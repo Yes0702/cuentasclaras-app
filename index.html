@@ -2046,7 +2046,7 @@ function ccSugerirIcono(nombre){
 }
 function ccIconoRubro(r){ return (r && r.icono) ? r.icono : ccSugerirIcono(r ? r.nombre : ""); }
 function ccIconoPorNombreRubro(nombre){
-  const r = (state.rubros||[]).find(x=>x.nombre===nombre);
+  const r = (ccRubros()||[]).find(x=>x.nombre===nombre) || (state.rubros||[]).find(x=>x.nombre===nombre);
   return r ? ccIconoRubro(r) : ccSugerirIcono(nombre);
 }
 function ccElegirIconoTemp(idx, icono){
@@ -2269,6 +2269,16 @@ const CC_GRUPOS_SYNC = [
   { tipo:"historialFE",         clave:"id",
     lista: s=> (s.fondoEmergencia||{}).historial,
     escribir: (s,a)=>{ s.fondoEmergencia = s.fondoEmergencia || {}; s.fondoEmergencia.historial = a; } },
+  // Presupuesto de cada mes pasado: se une rubro por rubro (más una marca por mes).
+  { tipo:"presupuestoMes",      clave:"__k",
+    lista: s=>{ const out = [], pm = s.presupuestoMeses || {};
+      Object.keys(pm).forEach(k=>{ out.push({ __k: k + "|", __mes: k }); ((pm[k] && pm[k].rubros) || []).forEach(r=> out.push(Object.assign({ __k: k + "|" + r.nombre, __mes: k }, r))); });
+      return out; },
+    escribir: (s,a)=>{ const pm = {};
+      a.forEach(x=>{ const k = x.__mes; if(!k) return; if(!pm[k]) pm[k] = { rubros: [] }; if(x.__k === k + "|") return;
+        const r = Object.assign({}, x); delete r.__k; delete r.__mes; pm[k].rubros.push(r); });
+      Object.keys(pm).forEach(k=> pm[k].rubros.sort((x,y)=> (x.prioridad||0) - (y.prioridad||0)));
+      s.presupuestoMeses = pm; } },
   // Ingreso principal guardado mes por mes: cada mes se une por separado.
   { tipo:"ingresoMes",          clave:"__mes",
     lista: s=> Object.keys(s.ingresoPrincipalPorMes || {}).map(k=> Object.assign({ __mes:k }, s.ingresoPrincipalPorMes[k])),
@@ -2295,6 +2305,11 @@ function ccEtiquetaItemSync(tipo, x){
     case "inversiones": return "Inversión: " + (x.nombre||"") + " — " + money(x.monto);
     case "rubros": return "Rubro: " + (x.nombre||"") + (x.modo === "valor" ? " — " + money(x.valor) : (x.pct ? " — " + x.pct + "%" : ""));
     case "historialFE": return "Aporte al fondo de emergencia: " + money(x.monto) + " (" + (x.fecha||"") + ")";
+    case "presupuestoMes": {
+      const [yy, mm] = String(x.__mes||"").split("-").map(Number);
+      const mesTxt = (MESES[(mm||1)-1] || "") + " " + (yy||"");
+      return String(x.__k||"").endsWith("|") ? "Presupuesto de " + mesTxt : "Presupuesto de " + mesTxt + " · Rubro: " + (x.nombre||"") + (x.modo === "valor" ? " — " + money(x.valor) : (x.pct ? " — " + x.pct + "%" : ""));
+    }
     case "ingresoMes": {
       const k = Number(x.__mes) || 0;
       return "Ingreso principal de " + (MESES[(k % 100) - 1] || "") + " " + Math.floor(k / 100) + ": " + money(x.monto);
@@ -2308,6 +2323,7 @@ function ccEtiquetaItemSync(tipo, x){
 function ccCompararEstados(local, nube){
   const r = { soloCelular: [], soloNube: [], cambiados: [], total: 0 };
   CC_GRUPOS_SYNC.forEach(g=>{
+    if(g.tipo === "presupuestoMes") return;   // historial: se toma el de la nube
     const a = g.lista(local) || [], b = g.lista(nube) || [];
     const enNube = new Map(b.map(x=> [String(x[g.clave]), x]));
     const enCelular = new Map(a.map(x=> [String(x[g.clave]), x]));
@@ -2575,6 +2591,8 @@ function ccUnir3(base, local, nube){
 }
 
 let state = loadState();
+// Al abrir la app siempre se arranca en el mes actual (no en el último que se miró).
+{ const hoyD = new Date(); state.mesActivo = MESES[hoyD.getMonth()]; state.anioActivo = hoyD.getFullYear(); }
 
 function loadState(){
   const base = defaultState();
@@ -2673,6 +2691,11 @@ function hidratar(parsed, base){
   (s.metas||[]).forEach(m=>{ if(ccAplicarRendimientos(m, "ahorrado") > 0) ccMarcarMetaCumplida(m); });
   s.fondoEmergencia.historial = Array.isArray(s.fondoEmergencia.historial) ? s.fondoEmergencia.historial : [];
   s.inversiones = Array.isArray(s.inversiones) ? s.inversiones : [];
+  // Presupuesto guardado de cada mes pasado
+  { const pm = {}; const orig = (s.presupuestoMeses && typeof s.presupuestoMeses === "object" && !Array.isArray(s.presupuestoMeses)) ? s.presupuestoMeses : {};
+    Object.keys(orig).forEach(k=>{ if(/^\d{4}-\d{2}$/.test(k) && orig[k] && Array.isArray(orig[k].rubros)) pm[k] = { rubros: ccRubrosSinNombresRepetidos(orig[k].rubros.map(r=> normalizarRubro(r, s.ingreso))) }; });
+    s.presupuestoMeses = pm; }
+  ccCongelarPresupuestosPasados(s);
   s.alarmas = Array.isArray(s.alarmas) && s.alarmas.length
     ? s.alarmas.map(normalizarAlarma)
     : (s.alarma ? [normalizarAlarma(s.alarma)] : [nuevaAlarma("Recordatorio")]);
@@ -2888,22 +2911,80 @@ function ccConfirmModalResolver(valor){
   if(cb) cb(valor);
 }
 
+/* ===== Presupuesto por mes =====
+   state.rubros es el presupuesto VIGENTE (mes actual y los que vienen).
+   state.presupuestoMeses["AAAA-MM"] = { rubros:[...] } guarda cómo quedó el
+   presupuesto de cada mes PASADO: se congela solo cuando empieza el mes
+   siguiente. Así, borrar o cambiar un rubro hoy no altera los meses anteriores,
+   y corregir un mes pasado solo cambia ese mes. */
+function ccMesKey(mes, anio){ return Number(anio) + "-" + String(MESES.indexOf(mes)+1).padStart(2,"0"); }
+function ccMesKeyHoy(){ const d = new Date(); return d.getFullYear() + "-" + String(d.getMonth()+1).padStart(2,"0"); }
+function ccEsMesPasado(mes, anio){ return MESES.includes(mes) && Number(anio) > 0 && ccMesKey(mes, anio) < ccMesKeyHoy(); }
+function ccRubrosMes(mes, anio, s){
+  s = s || state;
+  if(!MESES.includes(mes) || !(Number(anio) > 0)) return s.rubros;
+  const k = ccMesKey(mes, anio);
+  const p = s.presupuestoMeses && s.presupuestoMeses[k];
+  return (p && Array.isArray(p.rubros) && k < ccMesKeyHoy()) ? p.rubros : s.rubros;
+}
+// Rubros del mes que se está mirando arriba (el mismo arreglo: editarlo cambia ese mes).
+function ccRubros(){ return ccRubrosMes(state.mesActivo, state.anioActivo); }
+function ccEditandoMesPasado(){ return ccRubros() !== state.rubros; }
+function ccEsMesFuturo(){ return ccMesKey(state.mesActivo, state.anioActivo) > ccMesKeyHoy(); }
+// Rubros del mes activo + los vigentes (sin repetir): para elegir el rubro de un gasto.
+function ccRubrosUnion(){
+  const vistos = new Set(), out = [];
+  ccRubros().concat(state.rubros).forEach(r=>{ if(r && !vistos.has(r.nombre)){ vistos.add(r.nombre); out.push(r); } });
+  return out;
+}
+function ccMesTexto(mes, anio){ return (MESES_LARGO[MESES.indexOf(mes)] || mes).toLowerCase() + " " + anio; }
+// Congela el presupuesto de los meses pasados que aún no lo tienen (máximo 24 meses atrás).
+function ccCongelarPresupuestosPasados(s){
+  if(!s || !Array.isArray(s.rubros)) return;
+  if(!s.presupuestoMeses || typeof s.presupuestoMeses !== "object" || Array.isArray(s.presupuestoMeses)) s.presupuestoMeses = {};
+  const hoy = ccMesKeyHoy();
+  let primero = null;
+  const ver = (mes, anio)=>{ if(!MESES.includes(mes) || !(Number(anio) > 0)) return; const k = ccMesKey(mes, anio); if(!primero || k < primero) primero = k; };
+  (s.gastos||[]).forEach(g=> ver(g.mes, g.anio));
+  (s.ingresosOcasionales||[]).forEach(i=> ver(i.mes, i.anio));
+  if(!primero || primero >= hoy) return;
+  const d = new Date(); d.setDate(1); d.setMonth(d.getMonth() - 24);
+  const limite = d.getFullYear() + "-" + String(d.getMonth()+1).padStart(2,"0");
+  if(primero < limite) primero = limite;
+  let [y, m] = primero.split("-").map(Number);
+  for(let i = 0; i < 400; i++){
+    const k = y + "-" + String(m).padStart(2,"0");
+    if(k >= hoy) break;
+    if(!s.presupuestoMeses[k]) s.presupuestoMeses[k] = { rubros: JSON.parse(JSON.stringify(s.rubros)) };
+    if(m === 12){ y++; m = 1; } else m++;
+  }
+}
+// Monto de cada rubro en un mes cualquiera, con los rubros e ingreso de ESE mes.
+function ccMontosRubrosMes(mes, anio){
+  const lista = ccRubrosMes(mes, anio);
+  const ingreso = ccIngresoDelMesHistorico(mes, anio);
+  const fijos = lista.filter(r=>r.modo==="valor").reduce((t,r)=> t + (r.valor||0), 0);
+  const pctIng = lista.filter(r=>r.modo==="pctIngreso").reduce((t,r)=> t + ingreso*(r.pct||0)/100, 0);
+  const sob = Math.max(0, ingreso - fijos - pctIng - totalPagosDeuda());
+  return lista.map(r=>({ r, monto: r.modo==="valor" ? (r.valor||0) : r.modo==="pctIngreso" ? ingreso*(r.pct||0)/100 : sob*(r.pct||0)/100 }));
+}
+
 /* ---- Cálculo del presupuesto (fijos por valor, resto por % del sobrante) ---- */
 function totalFijos(){
-  return state.rubros.filter(r=>r.modo==="valor").reduce((s,r)=> s + (r.valor||0), 0);
+  return ccRubros().filter(r=>r.modo==="valor").reduce((s,r)=> s + (r.valor||0), 0);
 }
 function totalPagosDeuda(){
   // suma de los pagos mensuales de las deudas que aún tienen saldo
   return state.deudas.filter(d=>d.saldo>0).reduce((s,d)=> s + (d.pago||0), 0);
 }
 function totalPctIngreso(){
-  return state.rubros.filter(r=>r.modo==="pctIngreso").reduce((s,r)=> s + (state.ingreso * (r.pct||0)/100), 0);
+  return ccRubros().filter(r=>r.modo==="pctIngreso").reduce((s,r)=> s + (state.ingreso * (r.pct||0)/100), 0);
 }
 function sobrante(){
   return state.ingreso - totalFijos() - totalPctIngreso() - totalPagosDeuda();
 }
 function pctRepartido(){
-  return state.rubros.filter(r=>r.modo==="pct").reduce((s,r)=> s + (r.pct||0), 0);
+  return ccRubros().filter(r=>r.modo==="pct").reduce((s,r)=> s + (r.pct||0), 0);
 }
 function montoRubro(r){
   if(!r) return 0;
@@ -2912,10 +2993,10 @@ function montoRubro(r){
   return Math.max(0, sobrante()) * (r.pct||0)/100;
 }
 function montoRubroPorNombre(nombre){
-  return montoRubro(state.rubros.find(r=>r.nombre===nombre));
+  return montoRubro(ccRubros().find(r=>r.nombre===nombre));
 }
 function totalPresupuestado(){
-  return state.rubros.reduce((s,r)=> s + montoRubro(r), 0);
+  return ccRubros().reduce((s,r)=> s + montoRubro(r), 0);
 }
 function realPorRubro(nombre, mes, anio){
   return state.gastos.filter(g =>
@@ -3178,9 +3259,9 @@ async function ccGenerarPDFResumen(){
       huboMensual = true;
       totalMensual += snap.monto||0;
     }
-    state.rubros.forEach(r=>{
+    ccMontosRubrosMes(m, a).forEach(({ r, monto })=>{
       if(!porRubro[r.nombre]) porRubro[r.nombre] = { presupuestado:0, gastado:0 };
-      porRubro[r.nombre].presupuestado += montoRubro(r);
+      porRubro[r.nombre].presupuestado += monto;
     });
     let gastadoMes = 0, conAhorrosMes = 0;
     const porRubroMes = {};
@@ -3901,7 +3982,7 @@ function renderOrdenPagos(){
   if(!box) return;
   // Reunir rubros fijos con monto y deudas con saldo
   const items = [];
-  state.rubros.filter(r=>r.tipo==="Fijo").forEach(r=>{
+  ccRubros().filter(r=>r.tipo==="Fijo").forEach(r=>{
     const monto = montoRubro(r);
     if(monto>0) items.push({ tipo:"rubro", nombre:r.nombre, dia:r.diaPago||0, monto, icono:"📌" });
   });
@@ -4027,7 +4108,7 @@ function renderDashboard(){
   // barras por tipo
   const tipoBars = document.getElementById("tipoBars");
   tipoBars.innerHTML = TIPOS.map(t=>{
-    const rubrosTipo = state.rubros.filter(r=>r.tipo===t);
+    const rubrosTipo = ccRubros().filter(r=>r.tipo===t);
     if(rubrosTipo.length===0) return "";
     const presuTipo = rubrosTipo.reduce((s,r)=> s+montoRubro(r), 0);
     const realTipo = rubrosTipo.reduce((s,r)=> s+realPorRubro(r.nombre, state.mesActivo, state.anioActivo), 0);
@@ -4040,7 +4121,7 @@ function renderDashboard(){
   }).join("");
 
   // prioridad de pago
-  const todosOrden = state.rubros.slice().sort((a,b)=>a.prioridad-b.prioridad);
+  const todosOrden = ccRubros().slice().sort((a,b)=>a.prioridad-b.prioridad);
   const orden = mostrarTodaPrioridad ? todosOrden : todosOrden.slice(0,6);
   document.getElementById("priorityList").innerHTML = orden.map(r=>
     `<li>${esc(r.nombre)}<b>${money(montoRubro(r))}</b></li>`
@@ -4548,9 +4629,19 @@ function renderPresupuesto(){
 
   const cont = document.getElementById("rubroGroups");
   cont.innerHTML = "";
+  // Aviso de qué mes se está editando
+  if(ccEditandoMesPasado() || ccEsMesFuturo()){
+    const av = document.createElement("div");
+    av.id = "ccAvisoPresuMes";
+    av.style.cssText = "margin:0 0 12px; padding:10px 13px; border-radius:12px; background:#FFF4E6; border:1px solid #F0D8A8; color:#8A5A1F; font-size:13px; font-weight:700; line-height:1.45;";
+    av.textContent = ccEditandoMesPasado()
+      ? "✏️ Estás editando el presupuesto de " + ccMesTexto(state.mesActivo, state.anioActivo) + ". Los cambios solo aplican a ese mes."
+      : "ℹ️ Estás viendo " + ccMesTexto(state.mesActivo, state.anioActivo) + ". Los cambios en los rubros aplican desde el mes actual en adelante.";
+    cont.appendChild(av);
+  }
 
   TIPOS.forEach(t=>{
-    const rubrosTipo = state.rubros.filter(r=>r.tipo===t).sort((a,b)=>a.prioridad-b.prioridad);
+    const rubrosTipo = ccRubros().filter(r=>r.tipo===t).sort((a,b)=>a.prioridad-b.prioridad);
     const deudasActivas = state.deudas.filter(d=>d.saldo>0);
     const esFijoConDeudas = (t==="Fijo" && deudasActivas.length>0);
     if(rubrosTipo.length===0 && !esFijoConDeudas) return;
@@ -4577,7 +4668,7 @@ function renderPresupuesto(){
     cont.appendChild(box);
 
     rubrosTipo.forEach(r=>{
-      const idx = state.rubros.indexOf(r);
+      const idx = ccRubros().indexOf(r);
       if(editingRubroIdx === idx){
         const panel = document.createElement("div");
         panel.className = "edit-panel";
@@ -4620,8 +4711,8 @@ function renderPresupuesto(){
           <div class="edit-actions">
             <button class="btn-primary" style="margin:0;" onclick="saveRubroEdit(${idx})">Guardar</button>
       ${esPendiente("rubro:"+idx)
-        ? `<button class="btn-danger" style="margin:0; flex:0 0 auto;" onclick="deleteRubro(${idx})">¿Seguro?</button>`
-        : `<button class="btn-danger" style="margin:0; flex:0 0 auto;" onclick="pideConfirmar('rubro:${idx}', renderPresupuesto)">Eliminar</button>`}
+        ? `<button class="btn-danger" style="margin:0; flex:0 0 auto;" onclick="deleteRubro(${idx})">Eliminar</button>`
+        : `<button class="btn-danger" style="margin:0; flex:0 0 auto;" onclick="deleteRubro(${idx})">Eliminar</button>`}
             <button class="btn-ghost" style="margin:0;" onclick="closeRubroEdit()">Cerrar</button>
           </div>`;
         box.appendChild(panel);
@@ -4678,18 +4769,18 @@ function renderPresupuesto(){
   cont.querySelectorAll(".cantInput").forEach(inp=>{
     if(window.ccPuedeEditar === false){ inp.disabled = true; return; }
     const idx = +inp.dataset.idx;
-    const esValor = state.rubros[idx].modo === "valor";
+    const esValor = ccRubros()[idx].modo === "valor";
     inp.addEventListener("input", e=>{
       if(esValor){
         const digits = e.target.value.replace(/\D/g,"");
         e.target.value = digits ? Number(digits).toLocaleString("es-CO") : "";
-        state.rubros[idx].valor = digits ? parseInt(digits,10) : 0;
+        ccRubros()[idx].valor = digits ? parseInt(digits,10) : 0;
       } else {
         let v = e.target.value.replace(/[^\d.]/g,"");
         const parts = v.split(".");
         if(parts.length>2) v = parts[0]+"."+parts.slice(1).join("");
         e.target.value = v;
-        state.rubros[idx].pct = parseFloat(v)||0;
+        ccRubros()[idx].pct = parseFloat(v)||0;
       }
       saveState();
       renderPresupuestoLigero();
@@ -4712,13 +4803,13 @@ function renderPresupuestoLigero(){
   document.querySelectorAll("#rubroGroups .rubro-row").forEach(row=>{
     const inp = row.querySelector(".cantInput");
     if(!inp) return;
-    const r = state.rubros[+inp.dataset.idx];
+    const r = ccRubros()[+inp.dataset.idx];
     const cell = row.querySelector(".r-monto");
     cell.innerHTML = `${r.modo==="valor"?"valor fijo":pct(r.pct)}<b>${money(montoRubro(r))}</b>`;
   });
   // Actualiza los totales de cada grupo (encabezado y subtotal) al instante
   TIPOS.forEach(t=>{
-    const gm = state.rubros.filter(r=>r.tipo===t).reduce((s,r)=>s+montoRubro(r),0);
+    const gm = ccRubros().filter(r=>r.tipo===t).reduce((s,r)=>s+montoRubro(r),0);
     document.querySelectorAll(`[data-group-total="${t}"]`).forEach(el=>el.textContent = money(gm));
     document.querySelectorAll(`[data-group-subtotal="${t}"]`).forEach(el=>el.textContent = money(gm));
   });
@@ -4769,7 +4860,7 @@ function onEditModoChange(idx){
    no puede haber dos con el mismo nombre (sin importar mayúsculas). */
 function ccRubroNombreRepetido(nombre, idxPropio){
   const n = String(nombre||"").trim().toLowerCase();
-  return state.rubros.some((r, i)=> i !== idxPropio && String(r.nombre||"").trim().toLowerCase() === n);
+  return ccRubros().some((r, i)=> i !== idxPropio && String(r.nombre||"").trim().toLowerCase() === n);
 }
 function ccRubrosSinNombresRepetidos(rubros){
   const usados = new Set();
@@ -4794,14 +4885,19 @@ function saveRubroEdit(idx){
   const icono = iconoEl ? iconoEl.value : "";
   if(!nombre){ toast("El rubro necesita un nombre."); return; }
   if(ccRubroNombreRepetido(nombre, idx)){ toast("Ya existe un rubro con ese nombre."); return; }
-  const oldNombre = state.rubros[idx].nombre;
-  state.rubros[idx] = {
+  const lista = ccRubros();
+  const oldNombre = lista[idx].nombre;
+  lista[idx] = {
     nombre, tipo, prioridad, modo,
     valor: modo==="valor" ? cant : 0,
     pct:   modo!=="valor" ? cant : 0,
     diaPago, icono
   };
   if(oldNombre !== nombre){
+    // El nombre es lo que une al rubro con sus gastos: se cambia en todos los meses.
+    [state.rubros].concat(Object.values(state.presupuestoMeses||{}).map(p=> p.rubros||[])).forEach(arr=>{
+      if(arr !== lista) arr.forEach(x=>{ if(x.nombre === oldNombre) x.nombre = nombre; });
+    });
     state.gastos.forEach(g=>{
       if(g.rubro===oldNombre) g.rubro = nombre;
       if(g.origenFijo===oldNombre) g.origenFijo = nombre;
@@ -4815,10 +4911,20 @@ function saveRubroEdit(idx){
   toast("Rubro actualizado");
 }
 
-function deleteRubro(idx){
+async function deleteRubro(idx){
   if(!ccPuedeEditarCheck()) return;
   limpiarPendiente("rubro:"+idx);
-  state.rubros.splice(idx,1);
+  const lista = ccRubros();
+  const r = lista[idx];
+  if(!r) return;
+  const mesTxt = ccMesTexto(state.mesActivo, state.anioActivo);
+  const n = state.gastos.filter(g=> g.rubro === r.nombre && g.mes === state.mesActivo && g.anio === state.anioActivo).length;
+  const msg = (ccEditandoMesPasado()
+      ? "Se quitará \"" + r.nombre + "\" solo del presupuesto de " + mesTxt + ". Los demás meses no cambian."
+      : "Se quitará \"" + r.nombre + "\" del presupuesto desde " + ccMesTexto(MESES[new Date().getMonth()], new Date().getFullYear()) + " en adelante. Los meses anteriores quedan como estaban en tu historial.")
+    + (n ? " Este mes tiene " + n + " gasto" + (n===1?"":"s") + " en este rubro: se conservan." : "");
+  if(!(await ccConfirmAsync(msg))){ renderPresupuesto(); return; }
+  lista.splice(idx,1);
   editingRubroIdx = null;
   saveState();
   renderAll();
@@ -4858,7 +4964,7 @@ function addCustomRubro(){
   const icono = document.getElementById("newRubroIcono").value || "";
   if(!nombre){ toast("Ponle un nombre al rubro."); return; }
   if(ccRubroNombreRepetido(nombre, -1)){ toast("Ya existe un rubro con ese nombre."); return; }
-  const maxPrio = state.rubros.reduce((m,r)=>Math.max(m,r.prioridad),0);
+  const maxPrio = ccRubros().reduce((m,r)=>Math.max(m,r.prioridad),0);
   const nuevoRubro = {
     nombre, tipo, prioridad:maxPrio+1, modo,
     valor: modo==="valor" ? cant : 0,
@@ -4866,7 +4972,7 @@ function addCustomRubro(){
     diaPago
   };
   if(icono) nuevoRubro.icono = icono;
-  state.rubros.push(nuevoRubro);
+  ccRubros().push(nuevoRubro);
   document.getElementById("newRubroNombre").value = "";
   document.getElementById("newRubroCant").value = "";
   document.getElementById("newRubroDia").value = "";
@@ -4883,7 +4989,7 @@ function addCustomRubro(){
 
 function normalizarPct(){
   if(!ccPuedeEditarCheck()) return;
-  const pctRubros = state.rubros.filter(r=>r.modo==="pct");
+  const pctRubros = ccRubros().filter(r=>r.modo==="pct");
   const total = pctRubros.reduce((s,r)=>s+r.pct,0);
   if(pctRubros.length===0){ toast("No hay rubros por porcentaje."); return; }
   if(total<=0){
@@ -4920,10 +5026,10 @@ function ccOrdenarPorUso(lista){
 let ccRubrosParaPicker = [];
 function ccActualizarBotonRubro(){
   const val = document.getElementById("gRubro").value;
-  const r = state.rubros.find(x=>x.nombre===val);
+  const r = ccRubrosUnion().find(x=>x.nombre===val);
   const txt = document.getElementById("gRubroBtnTxt");
   if(!txt) return;
-  txt.textContent = r ? (ccIconoRubro(r)+" "+r.nombre) : (state.rubros.length ? "Elegir rubro…" : "(crea rubros variables en Presupuesto)");
+  txt.textContent = r ? (ccIconoRubro(r)+" "+r.nombre) : (ccRubrosUnion().length ? "Elegir rubro…" : "(crea rubros variables en Presupuesto)");
 }
 function ccAbrirPickerRubro(){
   if(!ccRubrosParaPicker.length){ toast("Primero crea un rubro variable en Presupuesto."); return; }
@@ -4974,7 +5080,7 @@ function ccCerrarPickerRubro(){
 }
 function fillRubroSelects(){
   // Selector de gasto MANUAL: excluye los rubros Fijos (esos van solo por interruptor), ordenado por uso
-  const noFijos = ccOrdenarPorUso(state.rubros.filter(r=>r.tipo!=="Fijo"));
+  const noFijos = ccOrdenarPorUso(ccRubrosUnion().filter(r=>r.tipo!=="Fijo"));
   ccRubrosParaPicker = noFijos;   // lista que usa el buscador de rubro
   const gR = document.getElementById("gRubro");
   const prevG = gR.value;
@@ -4986,12 +5092,12 @@ function fillRubroSelects(){
   ccActualizarBotonRubro();
 
   // Filtro de la lista: muestra TODOS (para poder ver también los fijos registrados), también por uso
-  const optsTodos = ccOrdenarPorUso(state.rubros)
+  const optsTodos = ccOrdenarPorUso(ccRubrosUnion())
     .map(r=>`<option value="${esc(r.nombre)}">${ccIconoRubro(r)} ${esc(r.nombre)}</option>`).join("");
   const fR = document.getElementById("filtroRubro");
   const prevF = fR.value || "Todos";
   fR.innerHTML = `<option value="Todos">Todos los rubros</option>` + optsTodos;
-  fR.value = (prevF==="Todos" || state.rubros.some(r=>r.nombre===prevF)) ? prevF : "Todos";
+  fR.value = (prevF==="Todos" || ccRubrosUnion().some(r=>r.nombre===prevF)) ? prevF : "Todos";
 }
 
 function fillMesAnioSelects(){
@@ -5148,6 +5254,52 @@ function ccRevisarDiaFormGasto(){
 ["change","input"].forEach(ev=> document.getElementById("gFecha").addEventListener(ev, ccSincronizarMesAnioGasto));
 document.addEventListener("visibilitychange", ()=>{ if(document.visibilityState === "visible") ccRevisarDiaFormGasto(); });
 window.addEventListener("focus", ccRevisarDiaFormGasto);
+
+/* ---- Volver al mes actual ----
+   Si estabas mirando otro mes y sales de la app: al volver en menos de 5 minutos
+   se pregunta si sigues en ese mes; si pasaron 5 minutos o más, vuelve solo al
+   mes actual. */
+const CC_MIN_VOLVER_MES = 5 * 60 * 1000;
+let ccSalioDeLaAppEn = 0;
+function ccEnMesActual(){ const h = new Date(); return state.mesActivo === MESES[h.getMonth()] && Number(state.anioActivo) === h.getFullYear(); }
+function ccIrAlMesActual(){
+  const h = new Date();
+  state.mesActivo = MESES[h.getMonth()];
+  state.anioActivo = h.getFullYear();
+  chartState.inicio.pick = null; chartState.gastos.pick = null;
+  chartState.inicio.tortaPick = null; chartState.gastos.tortaPick = null;
+  ccSyncFiltroPendiente = true;
+  ccCerrarAvisoMes();
+  saveState(); renderAll();
+}
+function ccCerrarAvisoMes(){ const m = document.getElementById("ccAvisoMes"); if(m) m.remove(); }
+function ccPreguntarSeguirEnMes(){
+  if(ccEnMesActual() || document.getElementById("ccAvisoMes")) return;
+  const h = new Date();
+  const mesVisto = ccMesTexto(state.mesActivo, state.anioActivo);
+  const mesHoy = ccMesTexto(MESES[h.getMonth()], h.getFullYear());
+  const ov = document.createElement("div");
+  ov.id = "ccAvisoMes";
+  ov.style.cssText = "position:fixed; inset:0; z-index:9996; background:rgba(0,0,0,.55); display:flex; align-items:center; justify-content:center; padding:24px;";
+  ov.innerHTML = `
+    <div style="background:var(--surface); border-radius:20px; padding:22px 20px; max-width:340px; width:100%; text-align:center; box-shadow:0 20px 50px rgba(0,0,0,.3);">
+      <div style="font-size:36px; margin-bottom:6px;">📅</div>
+      <div style="font-size:17px; font-weight:800; color:var(--brand-dark); margin-bottom:6px;">¿Sigues en ${esc(mesVisto)}?</div>
+      <div style="font-size:13px; color:var(--ink); line-height:1.5; margin-bottom:14px;">Estabas mirando ${esc(mesVisto)}. El mes actual es ${esc(mesHoy)}.</div>
+      <button type="button" onclick="ccCerrarAvisoMes()" style="width:100%; background:var(--brand-dark); color:#fff; border:none; border-radius:12px; padding:12px; font-weight:800; cursor:pointer; margin-bottom:8px;">Seguir en ${esc(mesVisto)}</button>
+      <button type="button" onclick="ccIrAlMesActual()" style="width:100%; background:var(--surface-2); color:var(--ink); border:none; border-radius:12px; padding:12px; font-weight:700; cursor:pointer;">Ir al mes actual (${esc(mesHoy)})</button>
+    </div>`;
+  document.body.appendChild(ov);
+}
+document.addEventListener("visibilitychange", ()=>{
+  if(document.visibilityState === "hidden"){ ccSalioDeLaAppEn = Date.now(); return; }
+  if(!ccSalioDeLaAppEn) return;
+  const fuera = Date.now() - ccSalioDeLaAppEn;
+  ccSalioDeLaAppEn = 0;
+  if(ccEnMesActual()) return;
+  if(fuera >= CC_MIN_VOLVER_MES){ ccIrAlMesActual(); return; }
+  setTimeout(ccPreguntarSeguirEnMes, 300);
+});
 // Si la app queda abierta pasada la medianoche, cada minuto revisa si cambió el día / el mes.
 setInterval(()=>{ if(document.visibilityState === "visible") ccRevisarDiaFormGasto(); }, 60000);
 
@@ -5526,7 +5678,7 @@ function gastoFijoDelMes(nombreRubro){
 function renderGastosFijos(){
   const box = document.getElementById("gastosFijosList");
   if(!box) return;
-  const fijos = state.rubros.filter(r=>r.tipo==="Fijo").sort((a,b)=>a.prioridad-b.prioridad);
+  const fijos = ccRubros().filter(r=>r.tipo==="Fijo").sort((a,b)=>a.prioridad-b.prioridad);
   if(fijos.length===0){
     box.innerHTML = `<div class="empty-state">No tienes rubros fijos. Créalos en Presupuesto.</div>`;
     return;
@@ -5576,7 +5728,7 @@ async function toggleGastoFijo(nombreRubro){
     }
   }else{
     // Activar: registrar el gasto con el valor del rubro
-    const r = state.rubros.find(x=>x.nombre===nombreRubro && x.tipo==="Fijo");
+    const r = ccRubros().find(x=>x.nombre===nombreRubro && x.tipo==="Fijo");
     if(!r) return;
     const valor = montoRubro(r);
     if(valor<=0){ toast("Ese rubro no tiene valor asignado. Ponle un monto en Presupuesto."); return; }
@@ -5665,7 +5817,9 @@ function renderGastos(){
 let verTodosGastos = false;
 function pintarGasto(g){
   if(editingGastoId === g.id){
-    const opciones = state.rubros.map(r=>`<option value="${esc(r.nombre)}" ${r.nombre===g.rubro?"selected":""}>${ccIconoRubro(r)} ${esc(r.nombre)}</option>`).join("");
+    const listaG = ccRubrosMes(g.mes, g.anio);
+    const opciones = (listaG.some(r=> r.nombre === g.rubro) ? "" : `<option value="${esc(g.rubro)}" selected>${ccIconoPorNombreRubro(g.rubro)} ${esc(g.rubro)} (rubro eliminado)</option>`)
+      + listaG.map(r=>`<option value="${esc(r.nombre)}" ${r.nombre===g.rubro?"selected":""}>${ccIconoRubro(r)} ${esc(r.nombre)}</option>`).join("");
     return `
       <div class="edit-panel">
         <label>Rubro</label>
@@ -5811,8 +5965,9 @@ function renderResumen(){
 
   // Calcular datos y ORDEN de cada rubro:
   // 1=Sobregasto (arriba)  2=Alerta  3=OK con gasto  4=Sin gastar/en cero (abajo)
-  const datos = state.rubros.map(r=>{
-    const presu = montoRubro(r);
+  const montosMes = (mesF === "Todos" || anio === "Todos") ? ccRubros().map(r=>({ r, monto: montoRubro(r) })) : ccMontosRubrosMes(mesF, anio);
+  const datos = montosMes.map(({ r, monto })=>{
+    const presu = monto;
     const real = realPorRubro(r.nombre, mesF, anio);
     const dif = presu-real;
     let orden, estado;
@@ -6257,177 +6412,471 @@ function calcularAnchoColumnas(rows){
   });
   return anchos.map(w => Math.min(45, Math.max(9, (w||0)+3)));
 }
-function sheetXML(rows, conFiltro){
-  const numCols = rows.reduce((m,r)=>Math.max(m, r.length), 0);
-  const numRows = rows.length;
-  const anchos = calcularAnchoColumnas(rows);
-  const colsXml = (numCols>0)
-    ? `<cols>${anchos.map((w,i)=>`<col min="${i+1}" max="${i+1}" width="${w}" customWidth="1"/>`).join("")}</cols>`
-    : "";
-  const autoFilterXml = (conFiltro && numCols>0 && numRows>0)
-    ? `<autoFilter ref="A1:${colName(numCols-1)}${numRows}"/>`
-    : "";
-  const body = rows.map((row,ri)=>{
-    const cells = row.map((val,ci)=>{
-      const ref = colName(ci)+(ri+1);
-      if(val===null || val===undefined || val==="") return "";
-      if(typeof val === "number" && isFinite(val)) return `<c r="${ref}"><v>${val}</v></c>`;
-      return `<c r="${ref}" t="inlineStr"><is><t xml:space="preserve">${xmlEsc(val)}</t></is></c>`;
-    }).join("");
-    return `<row r="${ri+1}">${cells}</row>`;
-  }).join("");
+/* =====================================================================
+   EXCEL PROFESIONAL: estilos, fórmulas, colores, lista desplegable y gráficas
+   Cada hoja: { nombre, filas:[[celda...]], anchos:[], congelar:{col,fila},
+   filtro:"A1:G9", combinar:["A1:F1"], listas:[{celda, origen}],
+   colores:[{rango, formula, estilo:0|1|2}], graficas:[{...}] }
+   Celda: valor simple, o { v, f, s, t:"str" } (f = fórmula, s = estilo).
+   ===================================================================== */
+const XS = { normal:0, titulo:1, encabezado:2, dinero:3, texto:4, pct:5, dineroTot:6, textoTot:7,
+  nota:8, entrada:9, grupo:10, dineroEntrada:11, vacio:12, subtitulo:13, textoLargo:14, pctTot:15, numero:16 };
+function xlsEstilos(){
+  const borde = `<left style="thin"><color rgb="FFD1D5DB"/></left><right style="thin"><color rgb="FFD1D5DB"/></right><top style="thin"><color rgb="FFD1D5DB"/></top><bottom style="thin"><color rgb="FFD1D5DB"/></bottom><diagonal/>`;
+  const relleno = c=> `<fill><patternFill patternType="solid"><fgColor rgb="${c}"/><bgColor indexed="64"/></patternFill></fill>`;
+  const xf = (num, font, fill, border, extra)=> `<xf numFmtId="${num}" fontId="${font}" fillId="${fill}" borderId="${border}" xfId="0"${num?' applyNumberFormat="1"':''}${font?' applyFont="1"':''}${fill?' applyFill="1"':''}${border?' applyBorder="1"':''}${extra?' applyAlignment="1">'+extra+'</xf>':'/>'}`;
+  const xfs = [
+    xf(0,0,0,0),                                                        // 0 normal
+    xf(0,1,0,0),                                                        // 1 título
+    xf(0,2,2,1,'<alignment horizontal="center" vertical="center" wrapText="1"/>'), // 2 encabezado
+    xf(164,0,0,1),                                                      // 3 dinero
+    xf(0,0,0,1,'<alignment vertical="top"/>'),                          // 4 texto
+    xf(165,0,0,1),                                                      // 5 %
+    xf(164,3,3,1),                                                      // 6 dinero total
+    xf(0,3,3,1),                                                        // 7 texto total
+    xf(0,4,0,0),                                                        // 8 nota
+    xf(0,5,4,1),                                                        // 9 entrada (amarilla)
+    xf(0,6,5,1),                                                        // 10 grupo
+    xf(164,5,4,1),                                                      // 11 dinero entrada
+    xf(0,0,6,1),                                                        // 12 vacío (no estaba ese mes)
+    xf(0,3,0,0),                                                        // 13 subtítulo
+    xf(0,0,0,1,'<alignment vertical="top" wrapText="1"/>'),             // 14 texto largo
+    xf(165,3,3,1),                                                      // 15 % total
+    xf(0,0,0,1,'<alignment horizontal="center"/>')                      // 16 número centrado
+  ];
   return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">${colsXml}<sheetData>${body}</sheetData>${autoFilterXml}</worksheet>`;
+<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+<numFmts count="2"><numFmt numFmtId="164" formatCode="&quot;$&quot;#,##0"/><numFmt numFmtId="165" formatCode="0%"/></numFmts>
+<fonts count="7"><font><sz val="11"/><name val="Calibri"/></font><font><b/><sz val="15"/><color rgb="FF0B7D5C"/><name val="Calibri"/></font><font><b/><sz val="11"/><color rgb="FFFFFFFF"/><name val="Calibri"/></font><font><b/><sz val="11"/><name val="Calibri"/></font><font><i/><sz val="10"/><color rgb="FF6B7280"/><name val="Calibri"/></font><font><b/><sz val="11"/><color rgb="FF1F4E9E"/><name val="Calibri"/></font><font><b/><sz val="11"/><color rgb="FF0B7D5C"/><name val="Calibri"/></font></fonts>
+<fills count="7"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill>${relleno("FF0B7D5C")}${relleno("FFF1F5F9")}${relleno("FFFFF2CC")}${relleno("FFE8F5EF")}${relleno("FFF3F4F6")}</fills>
+<borders count="2"><border><left/><right/><top/><bottom/><diagonal/></border><border>${borde}</border></borders>
+<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>
+<cellXfs count="${xfs.length}">${xfs.join("")}</cellXfs>
+<cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>
+<dxfs count="3"><dxf><font><color rgb="FF9C0006"/></font><fill><patternFill><bgColor rgb="FFFFC7CE"/></patternFill></fill></dxf><dxf><font><color rgb="FF006100"/></font><fill><patternFill><bgColor rgb="FFC6EFCE"/></patternFill></fill></dxf><dxf><font><color rgb="FF9C5700"/></font><fill><patternFill><bgColor rgb="FFFFEB9C"/></patternFill></fill></dxf></dxfs>
+</styleSheet>`;
 }
-
-function construirXLSX(hojas){
+function xlsRefHoja(nombre){ return "'" + String(nombre).replace(/'/g, "''") + "'"; }
+function xlsCelda(val, ref){
+  if(val === null || val === undefined || val === "") return "";
+  if(typeof val !== "object"){
+    if(typeof val === "number" && isFinite(val)) return `<c r="${ref}"><v>${val}</v></c>`;
+    return `<c r="${ref}" t="inlineStr"><is><t xml:space="preserve">${xmlEsc(val)}</t></is></c>`;
+  }
+  const s = val.s ? ` s="${val.s}"` : "";
+  if(val.f){
+    const esTexto = typeof val.v === "string";
+    const v = (val.v === undefined || val.v === null) ? "" : `<v>${esTexto ? xmlEsc(val.v) : (isFinite(val.v) ? val.v : 0)}</v>`;
+    return `<c r="${ref}"${s}${esTexto ? ' t="str"' : ''}><f>${xmlEsc(val.f)}</f>${v}</c>`;
+  }
+  if(val.v === null || val.v === undefined || val.v === "") return val.s ? `<c r="${ref}"${s}/>` : "";
+  if(typeof val.v === "number" && isFinite(val.v)) return `<c r="${ref}"${s}><v>${val.v}</v></c>`;
+  return `<c r="${ref}"${s} t="inlineStr"><is><t xml:space="preserve">${xmlEsc(val.v)}</t></is></c>`;
+}
+function xlsHojaXML(h, conDibujo, primera){
+  const filas = h.filas || [];
+  const valorVisible = c=> (c && typeof c === "object") ? (c.v === undefined ? "" : c.v) : c;
+  const anchos = h.anchos || calcularAnchoColumnas(filas.map(r=> r.map(valorVisible)));
+  const cols = anchos.length ? `<cols>${anchos.map((w,i)=> `<col min="${i+1}" max="${i+1}" width="${w}" customWidth="1"/>`).join("")}</cols>` : "";
+  let pane = "";
+  if(h.congelar){
+    const x = h.congelar.col || 0, y = h.congelar.fila || 0;
+    const tl = colName(x) + (y + 1);
+    const activo = x && y ? "bottomRight" : (y ? "bottomLeft" : "topRight");
+    pane = `<pane${x ? ` xSplit="${x}"` : ""}${y ? ` ySplit="${y}"` : ""} topLeftCell="${tl}" activePane="${activo}" state="frozen"/><selection pane="${activo}" activeCell="${tl}" sqref="${tl}"/>`;
+  }
+  const vista = `<sheetViews><sheetView workbookViewId="0"${primera ? ' tabSelected="1"' : ''} zoomScale="100">${pane}</sheetView></sheetViews>`;
+  const datos = filas.map((fila, ri)=> `<row r="${ri+1}">${fila.map((c, ci)=> xlsCelda(c, colName(ci) + (ri+1))).join("")}</row>`).join("");
+  const filtro = h.filtro ? `<autoFilter ref="${h.filtro}"/>` : "";
+  const comb = (h.combinar||[]).length ? `<mergeCells count="${h.combinar.length}">${h.combinar.map(r=> `<mergeCell ref="${r}"/>`).join("")}</mergeCells>` : "";
+  let prio = 1;
+  const colores = (h.colores||[]).map(c=> `<conditionalFormatting sqref="${c.rango}"><cfRule type="expression" dxfId="${c.estilo||0}" priority="${prio++}"><formula>${xmlEsc(c.formula)}</formula></cfRule></conditionalFormatting>`).join("");
+  const listas = (h.listas||[]).length ? `<dataValidations count="${h.listas.length}">${h.listas.map(l=> `<dataValidation type="list" allowBlank="1" showInputMessage="1" showErrorMessage="1" sqref="${l.celda}"><formula1>${xmlEsc(l.origen)}</formula1></dataValidation>`).join("")}</dataValidations>` : "";
+  return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">${vista}<sheetFormatPr defaultRowHeight="15"/>${cols}<sheetData>${datos}</sheetData>${filtro}${comb}${colores}${listas}<pageMargins left="0.5" right="0.5" top="0.6" bottom="0.6" header="0.3" footer="0.3"/>${conDibujo ? '<drawing r:id="rId1"/>' : ''}</worksheet>`;
+}
+function xlsGraficaXML(g){
+  const esBarra = g.tipo === "bar";
+  const cache = (arr, num)=> `<c:${num ? "numCache" : "strCache"}>${num ? '<c:formatCode>General</c:formatCode>' : ''}<c:ptCount val="${arr.length}"/>${arr.map((v,i)=> `<c:pt idx="${i}"><c:v>${num ? (Number(v)||0) : xmlEsc(v)}</c:v></c:pt>`).join("")}</c:${num ? "numCache" : "strCache"}>`;
+  const series = g.series.map((s, i)=> `<c:ser><c:idx val="${i}"/><c:order val="${i}"/><c:tx><c:v>${xmlEsc(s.nombre)}</c:v></c:tx><c:spPr><a:solidFill><a:srgbClr val="${s.color}"/></a:solidFill></c:spPr><c:invertIfNegative val="0"/><c:cat><c:strRef><c:f>${xmlEsc(g.cats)}</c:f>${cache(g.catsCache||[], false)}</c:strRef></c:cat><c:val><c:numRef><c:f>${xmlEsc(s.ref)}</c:f>${cache(s.cache||[], true)}</c:numRef></c:val></c:ser>`).join("");
+  return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><c:roundedCorners val="0"/><c:chart><c:title><c:tx><c:rich><a:bodyPr/><a:p><a:pPr><a:defRPr sz="1200" b="1"/></a:pPr><a:r><a:rPr lang="es-CO" sz="1200" b="1"/><a:t>${xmlEsc(g.titulo)}</a:t></a:r></a:p></c:rich></c:tx><c:overlay val="0"/></c:title><c:autoTitleDeleted val="0"/><c:plotArea><c:layout/><c:barChart><c:barDir val="${esBarra ? "bar" : "col"}"/><c:grouping val="clustered"/><c:varyColors val="0"/>${series}<c:gapWidth val="70"/><c:axId val="5001"/><c:axId val="5002"/></c:barChart><c:catAx><c:axId val="5001"/><c:scaling><c:orientation val="${esBarra ? "maxMin" : "minMax"}"/></c:scaling><c:delete val="0"/><c:axPos val="${esBarra ? "l" : "b"}"/><c:numFmt formatCode="General" sourceLinked="0"/><c:majorTickMark val="none"/><c:minorTickMark val="none"/><c:tickLblPos val="nextTo"/><c:crossAx val="5002"/><c:crosses val="autoZero"/><c:auto val="1"/><c:lblAlgn val="ctr"/><c:lblOffset val="100"/><c:noMultiLvlLbl val="0"/></c:catAx><c:valAx><c:axId val="5002"/><c:scaling><c:orientation val="minMax"/></c:scaling><c:delete val="0"/><c:axPos val="${esBarra ? "b" : "l"}"/><c:majorGridlines><c:spPr><a:ln w="6350"><a:solidFill><a:srgbClr val="E5E7EB"/></a:solidFill></a:ln></c:spPr></c:majorGridlines><c:numFmt formatCode="&quot;$&quot;#,##0" sourceLinked="0"/><c:majorTickMark val="none"/><c:minorTickMark val="none"/><c:tickLblPos val="nextTo"/><c:crossAx val="5001"/><c:crosses val="${esBarra ? "autoZero" : "autoZero"}"/><c:crossBetween val="between"/></c:valAx></c:plotArea><c:legend><c:legendPos val="b"/><c:overlay val="0"/></c:legend><c:plotVisOnly val="1"/><c:dispBlanksAs val="gap"/></c:chart></c:chartSpace>`;
+}
+function xlsDibujoXML(graficas){
+  return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">${graficas.map((g, i)=> `<xdr:twoCellAnchor editAs="oneCell"><xdr:from><xdr:col>${g.ancla.c1}</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>${g.ancla.f1}</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from><xdr:to><xdr:col>${g.ancla.c2}</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>${g.ancla.f2}</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to><xdr:graphicFrame macro=""><xdr:nvGraphicFramePr><xdr:cNvPr id="${i+2}" name="Gráfica ${i+1}"/><xdr:cNvGraphicFramePr/></xdr:nvGraphicFramePr><xdr:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/></xdr:xfrm><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/chart"><c:chart xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" r:id="rId${i+1}"/></a:graphicData></a:graphic></xdr:graphicFrame><xdr:clientData/></xdr:twoCellAnchor>`).join("")}</xdr:wsDr>`;
+}
+function construirXLSXPro(hojas){
   const files = [];
-  const overrides = hojas.map((h,i)=>
-    `<Override PartName="/xl/worksheets/sheet${i+1}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>`).join("");
-
+  let nGraf = 0, nDib = 0;
+  const overrides = [];
+  const hojaFiles = [];
+  hojas.forEach((h, i)=>{
+    const graf = h.graficas || [];
+    overrides.push(`<Override PartName="/xl/worksheets/sheet${i+1}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>`);
+    hojaFiles.push({ name:`xl/worksheets/sheet${i+1}.xml`, data: xlsHojaXML(h, graf.length > 0, i === 0) });
+    if(graf.length){
+      nDib++;
+      const dib = nDib;
+      hojaFiles.push({ name:`xl/worksheets/_rels/sheet${i+1}.xml.rels`, data:
+`<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing" Target="../drawings/drawing${dib}.xml"/></Relationships>` });
+      overrides.push(`<Override PartName="/xl/drawings/drawing${dib}.xml" ContentType="application/vnd.openxmlformats-officedocument.drawing+xml"/>`);
+      const rels = [];
+      graf.forEach((g, j)=>{
+        nGraf++;
+        overrides.push(`<Override PartName="/xl/charts/chart${nGraf}.xml" ContentType="application/vnd.openxmlformats-officedocument.drawingml.chart+xml"/>`);
+        hojaFiles.push({ name:`xl/charts/chart${nGraf}.xml`, data: xlsGraficaXML(g) });
+        rels.push(`<Relationship Id="rId${j+1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart" Target="../charts/chart${nGraf}.xml"/>`);
+      });
+      hojaFiles.push({ name:`xl/drawings/drawing${dib}.xml`, data: xlsDibujoXML(graf) });
+      hojaFiles.push({ name:`xl/drawings/_rels/drawing${dib}.xml.rels`, data:
+`<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${rels.join("")}</Relationships>` });
+    }
+  });
   files.push({name:"[Content_Types].xml", data:
 `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
-<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
-<Default Extension="xml" ContentType="application/xml"/>
-<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
-${overrides}
-</Types>`});
-
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>${overrides.join("")}</Types>`});
   files.push({name:"_rels/.rels", data:
 `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
-<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
-</Relationships>`});
-
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>`});
   files.push({name:"xl/workbook.xml", data:
 `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
-<sheets>${hojas.map((h,i)=>`<sheet name="${xmlEsc(h.nombre).slice(0,31)}" sheetId="${i+1}" r:id="rId${i+1}"/>`).join("")}</sheets>
-</workbook>`});
-
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><bookViews><workbookView activeTab="0"/></bookViews><sheets>${hojas.map((h,i)=> `<sheet name="${xmlEsc(String(h.nombre).slice(0,31))}" sheetId="${i+1}" r:id="rId${i+1}"/>`).join("")}</sheets><calcPr calcId="191029" fullCalcOnLoad="1"/></workbook>`});
   files.push({name:"xl/_rels/workbook.xml.rels", data:
 `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
-${hojas.map((h,i)=>`<Relationship Id="rId${i+1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet${i+1}.xml"/>`).join("")}
-</Relationships>`});
-
-  hojas.forEach((h,i)=> files.push({name:`xl/worksheets/sheet${i+1}.xml`, data: sheetXML(h.filas, h.filtro)}));
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${hojas.map((h,i)=> `<Relationship Id="rId${i+1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet${i+1}.xml"/>`).join("")}<Relationship Id="rId${hojas.length+1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>`});
+  files.push({name:"xl/styles.xml", data: xlsEstilos()});
+  hojaFiles.forEach(f=> files.push(f));
   return zipFiles(files);
+}
+
+/* Arma todas las hojas del Excel del periodo elegido. Cada mes usa SUS rubros
+   (el presupuesto que tenía ese mes); un rubro borrado en un mes no aparece ahí. */
+function ccHojasExcel(per){
+  const meses = per.meses, n = meses.length;
+  const enPeriodo = new Set(meses.map(([m,a])=> m + "|" + a));
+  const gastosPeriodo = state.gastos.filter(g=> enPeriodo.has(g.mes + "|" + g.anio))
+    .slice().sort((a,b)=> (Number(a.anio)*100+MESES.indexOf(a.mes)) - (Number(b.anio)*100+MESES.indexOf(b.mes)) || (a.fecha||"").localeCompare(b.fecha||""));
+  const verIngresos = window.ccPuedeVerIngresos !== false;
+  const verDeudas = ccVerDeudasPermitido();
+  const etiquetaMes = ([m,a])=> m + " " + a;
+  const R = (h)=> xlsRefHoja(h) + "!";
+  const H_GASTOS = "Gastos", H_COMP = "Comparativo", H_RUBRO = "Ver un rubro", H_GRAF = "Gráficas";
+  const nombreV = nom=> ccNombreRubroVisible(nom);
+  const C = (v, s)=> ({ v, s });
+  const F = (f, v, s)=> ({ f, v, s });
+
+  // ---- Datos por mes ----
+  const datosMes = meses.map(([m,a])=>{
+    const montos = ccMontosRubrosMes(m, a);
+    const presu = {}; const tipo = {};
+    montos.forEach(({ r, monto })=>{ const k = nombreV(r.nombre); presu[k] = (presu[k]||0) + Math.round(monto); tipo[k] = r.tipo; });
+    const real = {};
+    let gastado = 0, conAhorros = 0;
+    gastosPeriodo.filter(g=> g.mes === m && g.anio === a).forEach(g=>{
+      const k = nombreV(g.rubro); real[k] = (real[k]||0) + (g.monto||0);
+      gastado += g.monto||0; if(g.pagadoCon) conAhorros += g.monto||0;
+    });
+    return { m, a, presu, tipo, real, gastado: Math.round(gastado), conAhorros: Math.round(conAhorros),
+      ingreso: Math.round(ccIngresoDelMesHistorico(m, a)), presupuestado: Math.round(montos.reduce((t,x)=> t + x.monto, 0)) };
+  });
+
+  // ---- Filas de rubros: todos los que existieron en algún mes del periodo + los que tuvieron gastos ----
+  const info = new Map();   // nombre -> { grupo, prioridad }
+  const ordenGrupo = TIPOS.concat(["Pagos de deuda", "Fuera del presupuesto"]);
+  meses.forEach(([m,a])=> ccRubrosMes(m, a).forEach(r=>{
+    const k = nombreV(r.nombre);
+    if(!info.has(k)) info.set(k, { grupo: r.tipo, prioridad: r.prioridad || 99 });
+  }));
+  gastosPeriodo.forEach(g=>{
+    const k = nombreV(g.rubro);
+    if(info.has(k)) return;
+    info.set(k, { grupo: /^Pago de deuda/.test(k) ? "Pagos de deuda" : "Fuera del presupuesto", prioridad: 999 });
+  });
+  const rubros = [...info.entries()].map(([nombre, x])=> Object.assign({ nombre }, x))
+    .sort((x,y)=> ordenGrupo.indexOf(x.grupo) - ordenGrupo.indexOf(y.grupo) || x.prioridad - y.prioridad || x.nombre.localeCompare(y.nombre));
+
+  // ================= Hoja: Gastos =================
+  const filasGastos = [[C("Fecha",XS.encabezado), C("Mes",XS.encabezado), C("Año",XS.encabezado), C("Rubro",XS.encabezado), C("Monto",XS.encabezado), C("Nota",XS.encabezado), C("De dónde salió",XS.encabezado)]];
+  gastosPeriodo.forEach(g=> filasGastos.push([C(g.fecha||"", XS.texto), C(g.mes, XS.texto), C(Number(g.anio), XS.numero), C(nombreV(g.rubro), XS.texto), C(Math.round(g.monto||0), XS.dinero), C(g.nota||"", XS.texto),
+    C(g.pagadoCon === "fondo" ? "Fondo de emergencia" : (g.pagadoCon === "meta" ? "Meta: " + (g.pagadoConNombre||"") : (g.aporteA ? "Aporte a ahorros (" + ccTextoAporteA(g).replace(/^\S+\s/, "") + ")" : "Dinero disponible")), XS.texto)]));
+  const ultG = Math.max(2, filasGastos.length);
+  const rngG = col=> R(H_GASTOS) + "$" + col + "$2:$" + col + "$" + ultG;
+
+  // ================= Hoja: Comparativo =================
+  // Columnas: A Grupo, B Rubro, C Tipo, luego por mes (Presupuesto, Real), luego Total presu, Total real, Diferencia, % usado, Estado
+  const colP = j=> colName(3 + j*2), colR = j=> colName(4 + j*2);
+  const cTP = colName(3 + n*2), cTR = colName(4 + n*2), cDif = colName(5 + n*2), cPct = colName(6 + n*2), cEst = colName(7 + n*2);
+  const filaIni = 5;
+  const comp = [];
+  comp.push([C("Comparativo por rubro · " + per.titulo, XS.titulo)]);
+  comp.push([C("Cada mes usa el presupuesto que tenía ese mes. Lo real se calcula solo desde la hoja Gastos (si cambias un gasto allá, aquí se actualiza).", XS.nota)]);
+  comp.push([C("En rojo: ese mes el rubro se pasó de su presupuesto. Gris: el rubro no estaba en el presupuesto de ese mes.", XS.nota)]);
+  const enc = [C("Grupo",XS.encabezado), C("Rubro",XS.encabezado), C("Tipo",XS.encabezado)];
+  meses.forEach(mm=>{ enc.push(C("Presupuesto " + etiquetaMes(mm), XS.encabezado)); enc.push(C("Real " + etiquetaMes(mm), XS.encabezado)); });
+  enc.push(C("Total presupuestado",XS.encabezado), C("Total real",XS.encabezado), C("Diferencia",XS.encabezado), C("% usado",XS.encabezado), C("Estado",XS.encabezado));
+  comp.push(enc);
+  const resumenRubro = [];   // para otras hojas
+  rubros.forEach((rb, i)=>{
+    const fila = filaIni + i;
+    const row = [C(rb.grupo, XS.grupo), C(rb.nombre, XS.texto), C(rb.grupo, XS.texto)];
+    let tP = 0, tR = 0;
+    const porMes = [];
+    datosMes.forEach((dm, j)=>{
+      const tienePresu = Object.prototype.hasOwnProperty.call(dm.presu, rb.nombre);
+      const p = tienePresu ? dm.presu[rb.nombre] : null;
+      const real = Math.round(dm.real[rb.nombre] || 0);
+      tP += p || 0; tR += real;
+      porMes.push({ p, real });
+      row.push(tienePresu ? C(p, XS.dinero) : C("", XS.vacio));
+      row.push(F(`SUMIFS(${rngG("E")},${rngG("D")},$B${fila},${rngG("B")},"${dm.m}",${rngG("C")},${dm.a})`, real, XS.dinero));
+    });
+    const sumaCols = (fn)=> datosMes.map((_, j)=> fn(j) + fila).join("+");
+    const esAhorro = rb.grupo === "Ahorro";
+    const estado = tP === 0 ? (tR > 0 ? "Sin presupuesto" : "Sin uso") : (tR > tP*1.05 ? (esAhorro ? "Ahorraste de más" : "Se pasó") : (tR >= tP*0.9 ? "Justo" : "Bien"));
+    row.push(F(sumaCols(colP), tP, XS.dinero));
+    row.push(F(sumaCols(colR), tR, XS.dinero));
+    row.push(F(`${cTP}${fila}-${cTR}${fila}`, tP - tR, XS.dinero));
+    row.push(F(`IF(${cTP}${fila}=0,"",${cTR}${fila}/${cTP}${fila})`, tP ? tR/tP : "", XS.pct));
+    row.push(F(`IF(${cTP}${fila}=0,IF(${cTR}${fila}>0,"Sin presupuesto","Sin uso"),IF(${cTR}${fila}>${cTP}${fila}*1.05,"${esAhorro ? "Ahorraste de más" : "Se pasó"}",IF(${cTR}${fila}>=${cTP}${fila}*0.9,"Justo","Bien")))`, estado, XS.texto));
+    comp.push(row);
+    resumenRubro.push({ nombre: rb.nombre, grupo: rb.grupo, fila, porMes, tP, tR, estado });
+  });
+  const filaFin = filaIni + rubros.length - 1;
+  const filaTot = filaFin + 1;
+  const totRow = [C("TOTAL", XS.textoTot), C("", XS.textoTot), C("", XS.textoTot)];
+  const colsSum = []; for(let j = 0; j < n; j++){ colsSum.push(colP(j), colR(j)); } colsSum.push(cTP, cTR, cDif);
+  const valTot = {}; resumenRubro.forEach(x=>{ x.porMes.forEach((pm, j)=>{ valTot[colP(j)] = (valTot[colP(j)]||0) + (pm.p||0); valTot[colR(j)] = (valTot[colR(j)]||0) + pm.real; }); valTot[cTP] = (valTot[cTP]||0) + x.tP; valTot[cTR] = (valTot[cTR]||0) + x.tR; });
+  valTot[cDif] = (valTot[cTP]||0) - (valTot[cTR]||0);
+  colsSum.forEach(c=> totRow.push(F(`SUM(${c}${filaIni}:${c}${filaFin})`, valTot[c]||0, XS.dineroTot)));
+  totRow.push(F(`IF(${cTP}${filaTot}=0,"",${cTR}${filaTot}/${cTP}${filaTot})`, valTot[cTP] ? valTot[cTR]/valTot[cTP] : "", XS.pctTot));
+  totRow.push(C("", XS.textoTot));
+  comp.push(totRow);
+  if(verIngresos){
+    const ing = [C("INGRESO", XS.textoTot), C("", XS.textoTot), C("", XS.textoTot)];
+    const quedo = [C("QUEDÓ (ingreso − gastado sin lo pagado con ahorros)", XS.textoTot), C("", XS.textoTot), C("", XS.textoTot)];
+    datosMes.forEach((dm, j)=>{
+      ing.push(C("", XS.textoTot)); ing.push(C(dm.ingreso, XS.dineroTot));
+      quedo.push(C("", XS.textoTot)); quedo.push(F(`${colR(j)}${filaTot+1}-(${colR(j)}${filaTot}-${dm.conAhorros})`, dm.ingreso - (dm.gastado - dm.conAhorros), XS.dineroTot));
+    });
+    comp.push(ing); comp.push(quedo);
+  }
+  const anchosComp = [22, 26, 18].concat(meses.flatMap(()=> [15, 15])).concat([16, 14, 14, 10, 17]);
+  const coloresComp = [];
+  for(let j = 0; j < n; j++){
+    coloresComp.push({ rango: `${colR(j)}${filaIni}:${colR(j)}${filaFin}`, formula: `AND(ISNUMBER(${colP(j)}${filaIni}),${colR(j)}${filaIni}>${colP(j)}${filaIni},$C${filaIni}<>"Ahorro")`, estilo: 0 });
+  }
+  coloresComp.push({ rango: `${cEst}${filaIni}:${cEst}${filaFin}`, formula: `$${cEst}${filaIni}="Se pasó"`, estilo: 0 });
+  coloresComp.push({ rango: `${cEst}${filaIni}:${cEst}${filaFin}`, formula: `OR($${cEst}${filaIni}="Bien",$${cEst}${filaIni}="Ahorraste de más")`, estilo: 1 });
+  coloresComp.push({ rango: `${cEst}${filaIni}:${cEst}${filaFin}`, formula: `OR($${cEst}${filaIni}="Justo",$${cEst}${filaIni}="Sin presupuesto")`, estilo: 2 });
+  const hojaComp = { nombre: H_COMP, filas: comp, anchos: anchosComp, congelar: { col: 2, fila: 4 }, colores: coloresComp };
+
+  // ================= Hoja: Resumen =================
+  const res = [];
+  res.push([C("Cuentas Claras · Resumen", XS.titulo)]);
+  res.push([C("Periodo: " + per.titulo + " · Generado: " + new Date().toLocaleString("es-CO"), XS.nota)]);
+  res.push([]);
+  res.push([C("Mes",XS.encabezado), C("Ingreso",XS.encabezado), C("Presupuestado",XS.encabezado), C("Gastado",XS.encabezado), C("Pagado con ahorros",XS.encabezado), C("Quedó",XS.encabezado)]);
+  const rIni = 5;
+  datosMes.forEach((dm, j)=>{
+    const f = rIni + j;
+    res.push([C(etiquetaMes([dm.m, dm.a]), XS.texto), verIngresos ? C(dm.ingreso, XS.dinero) : C("—", XS.texto), C(dm.presupuestado, XS.dinero),
+      F(`SUMIFS(${rngG("E")},${rngG("B")},"${dm.m}",${rngG("C")},${dm.a})`, dm.gastado, XS.dinero), C(dm.conAhorros, XS.dinero),
+      verIngresos ? F(`B${f}-(D${f}-E${f})`, dm.ingreso - (dm.gastado - dm.conAhorros), XS.dinero) : C("—", XS.texto)]);
+  });
+  const rFin = rIni + n - 1;
+  res.push([C("TOTAL", XS.textoTot), verIngresos ? F(`SUM(B${rIni}:B${rFin})`, datosMes.reduce((t,d)=> t+d.ingreso,0), XS.dineroTot) : C("—", XS.textoTot),
+    F(`SUM(C${rIni}:C${rFin})`, datosMes.reduce((t,d)=> t+d.presupuestado,0), XS.dineroTot), F(`SUM(D${rIni}:D${rFin})`, datosMes.reduce((t,d)=> t+d.gastado,0), XS.dineroTot),
+    F(`SUM(E${rIni}:E${rFin})`, datosMes.reduce((t,d)=> t+d.conAhorros,0), XS.dineroTot),
+    verIngresos ? F(`SUM(F${rIni}:F${rFin})`, datosMes.reduce((t,d)=> t + d.ingreso - (d.gastado - d.conAhorros),0), XS.dineroTot) : C("—", XS.textoTot)]);
+  res.push([]);
+  res.push([C("Cómo está hoy", XS.subtitulo)]);
+  res.push([C("Deuda pendiente", XS.texto), verDeudas ? C(Math.round(totalDeuda()), XS.dinero) : C("—", XS.texto)]);
+  res.push([C("Ahorrado en metas", XS.texto), C(Math.round(totalAhorradoMetas()), XS.dinero)]);
+  res.push([C("Fondo de emergencia (ahorrado)", XS.texto), C(Math.round(state.fondoEmergencia.ahorrado||0), XS.dinero)]);
+  res.push([C("Cantidad de gastos del periodo", XS.texto), C(gastosPeriodo.length, XS.numero)]);
+  const catsMes = `${R("Resumen")}$A$${rIni}:$A$${rFin}`, catsMesCache = datosMes.map(d=> etiquetaMes([d.m, d.a]));
+  const hojaRes = { nombre: "Resumen", filas: res, anchos: [30, 15, 16, 15, 19, 15], congelar: { col: 0, fila: 4 },
+    colores: verIngresos ? [{ rango:`F${rIni}:F${rFin}`, formula:`F${rIni}<0`, estilo:0 }, { rango:`F${rIni}:F${rFin}`, formula:`F${rIni}>=0`, estilo:1 }] : [],
+    graficas: [{ tipo:"col", titulo: verIngresos ? "Ingreso vs gastado por mes" : "Presupuestado vs gastado por mes", cats: catsMes, catsCache: catsMesCache,
+      series: (verIngresos ? [{ nombre:"Ingreso", ref:`${R("Resumen")}$B$${rIni}:$B$${rFin}`, color:"12A57A", cache: datosMes.map(d=> d.ingreso) }] : [])
+        .concat([{ nombre:"Presupuestado", ref:`${R("Resumen")}$C$${rIni}:$C$${rFin}`, color:"8C8C8C", cache: datosMes.map(d=> d.presupuestado) },
+                 { nombre:"Gastado", ref:`${R("Resumen")}$D$${rIni}:$D$${rFin}`, color:"E15759", cache: datosMes.map(d=> d.gastado) }]),
+      ancla: { c1: 7, f1: 2, c2: 15, f2: 20 } }] };
+
+  // ================= Hoja: Ver un rubro (lista desplegable + gráfica que cambia) =================
+  const inicial = resumenRubro.slice().sort((x,y)=> y.tR - x.tR)[0] || { nombre:"", porMes: datosMes.map(()=> ({ p:0, real:0 })), tP:0, tR:0, grupo:"", estado:"" };
+  const rangoComp = (col)=> `${R(H_COMP)}$${col}$${filaIni}:$${col}$${Math.max(filaIni, filaFin)}`;
+  const buscar = (col)=> `IFERROR(INDEX(${rangoComp(col)},MATCH($B$4,${rangoComp("B")},0)),0)`;
+  const vr = [];
+  vr.push([C("Ver un rubro", XS.titulo)]);
+  vr.push([C("Elige un rubro en la casilla amarilla (lista desplegable) y la tabla y la gráfica cambian solas.", XS.nota)]);
+  vr.push([]);
+  vr.push([C("Rubro:", XS.subtitulo), C(inicial.nombre, XS.entrada)]);
+  vr.push([]);
+  vr.push([C("Mes",XS.encabezado), C("Presupuesto",XS.encabezado), C("Real",XS.encabezado), C("Diferencia",XS.encabezado)]);
+  const vIni = 7;
+  datosMes.forEach((dm, j)=>{
+    const f = vIni + j, pm = inicial.porMes[j] || { p:0, real:0 };
+    vr.push([C(etiquetaMes([dm.m, dm.a]), XS.texto), F(buscar(colP(j)), pm.p||0, XS.dinero), F(buscar(colR(j)), pm.real, XS.dinero), F(`B${f}-C${f}`, (pm.p||0) - pm.real, XS.dinero)]);
+  });
+  const vFin = vIni + n - 1;
+  vr.push([C("TOTAL", XS.textoTot), F(`SUM(B${vIni}:B${vFin})`, inicial.tP, XS.dineroTot), F(`SUM(C${vIni}:C${vFin})`, inicial.tR, XS.dineroTot), F(`B${vFin+1}-C${vFin+1}`, inicial.tP - inicial.tR, XS.dineroTot)]);
+  vr.push([]);
+  vr.push([C("Grupo", XS.texto), F(`IFERROR(INDEX(${rangoComp("A")},MATCH($B$4,${rangoComp("B")},0)),"")`, inicial.grupo, XS.texto)]);
+  vr.push([C("Promedio real por mes", XS.texto), F(`C${vFin+1}/${n}`, n ? inicial.tR/n : 0, XS.dinero)]);
+  vr.push([C("% usado del presupuesto", XS.texto), F(`IF(B${vFin+1}=0,"",C${vFin+1}/B${vFin+1})`, inicial.tP ? inicial.tR/inicial.tP : "", XS.pct)]);
+  vr.push([C("Estado", XS.texto), F(`IFERROR(INDEX(${rangoComp(cEst)},MATCH($B$4,${rangoComp("B")},0)),"")`, inicial.estado, XS.texto)]);
+  vr.push([C("Movimientos en el periodo", XS.texto), F(`COUNTIFS(${rngG("D")},$B$4)`, gastosPeriodo.filter(g=> nombreV(g.rubro) === inicial.nombre).length, XS.numero)]);
+  const hojaRubro = { nombre: H_RUBRO, filas: vr, anchos: [28, 18, 16, 16], listas: rubros.length ? [{ celda:"B4", origen: rangoComp("B") }] : [],
+    colores: [{ rango:`C${vIni}:C${vFin}`, formula:`AND(B${vIni}>0,C${vIni}>B${vIni})`, estilo:0 }],
+    graficas: [{ tipo:"col", titulo:"Rubro elegido: presupuesto vs real por mes", cats:`${R(H_RUBRO)}$A$${vIni}:$A$${vFin}`, catsCache: datosMes.map(d=> etiquetaMes([d.m, d.a])),
+      series: [{ nombre:"Presupuesto", ref:`${R(H_RUBRO)}$B$${vIni}:$B$${vFin}`, color:"8C8C8C", cache: inicial.porMes.map(p=> p.p||0) },
+               { nombre:"Real", ref:`${R(H_RUBRO)}$C$${vIni}:$C$${vFin}`, color:"4E79A7", cache: inicial.porMes.map(p=> p.real) }],
+      ancla: { c1: 5, f1: 2, c2: 13, f2: 20 } }] };
+
+  // ================= Hoja: Gráficas =================
+  const grupos = ordenGrupo.filter(gr=> resumenRubro.some(x=> x.grupo === gr));
+  const gf = [];
+  gf.push([C("Gráficas comparativas por grupo de rubros", XS.titulo)]);
+  gf.push([C("Gris = presupuesto del periodo · Verde = lo real. Las tablas alimentan las gráficas y se actualizan solas.", XS.nota)]);
+  gf.push([]);
+  gf.push([C("Grupo",XS.encabezado), C("Presupuesto",XS.encabezado), C("Real",XS.encabezado)].concat(n > 1 ? datosMes.map(d=> C("Real " + etiquetaMes([d.m, d.a]), XS.encabezado)) : []));
+  const gIni = 5;
+  grupos.forEach((gr, i)=>{
+    const f = gIni + i;
+    const delGrupo = resumenRubro.filter(x=> x.grupo === gr);
+    const fila = [C(gr, XS.grupo),
+      F(`SUMIF(${rangoComp("A")},$A${f},${rangoComp(cTP)})`, delGrupo.reduce((t,x)=> t + x.tP, 0), XS.dinero),
+      F(`SUMIF(${rangoComp("A")},$A${f},${rangoComp(cTR)})`, delGrupo.reduce((t,x)=> t + x.tR, 0), XS.dinero)];
+    if(n > 1) datosMes.forEach((_, j)=> fila.push(F(`SUMIF(${rangoComp("A")},$A${f},${rangoComp(colR(j))})`, delGrupo.reduce((t,x)=> t + x.porMes[j].real, 0), XS.dinero)));
+    gf.push(fila);
+  });
+  const gFin = gIni + grupos.length - 1;
+  const catsGrupo = `${R(H_GRAF)}$A$${gIni}:$A$${Math.max(gIni, gFin)}`;
+  const graficasG = [];
+  const anchoGraf = 8, altoGraf = 16;
+  let filaGraf = Math.max(gFin + 2, 12);
+  graficasG.push({ tipo:"col", titulo:"Total por grupo: presupuesto vs real", cats: catsGrupo, catsCache: grupos,
+    series: [{ nombre:"Presupuesto", ref:`${R(H_GRAF)}$B$${gIni}:$B$${gFin}`, color:"8C8C8C", cache: grupos.map(gr=> resumenRubro.filter(x=> x.grupo===gr).reduce((t,x)=> t + x.tP, 0)) },
+             { nombre:"Real", ref:`${R(H_GRAF)}$C$${gIni}:$C$${gFin}`, color:"12A57A", cache: grupos.map(gr=> resumenRubro.filter(x=> x.grupo===gr).reduce((t,x)=> t + x.tR, 0)) }],
+    ancla: { c1: 0, f1: filaGraf, c2: anchoGraf, f2: filaGraf + altoGraf } });
+  if(n > 1){
+    const colores = ["4E79A7","F28E2B","E15759","76B7B2","59A14F","EDC948","B07AA1","FF9DA7","9C755F","BAB0AC","1F77B4","2CA02C"];
+    graficasG.push({ tipo:"col", titulo:"Gastado por grupo, mes a mes", cats: catsGrupo, catsCache: grupos,
+      series: datosMes.map((d, j)=> ({ nombre: etiquetaMes([d.m, d.a]), ref:`${R(H_GRAF)}$${colName(3+j)}$${gIni}:$${colName(3+j)}$${gFin}`, color: colores[j % colores.length],
+        cache: grupos.map(gr=> resumenRubro.filter(x=> x.grupo===gr).reduce((t,x)=> t + x.porMes[j].real, 0)) })),
+      ancla: { c1: anchoGraf + 1, f1: filaGraf, c2: anchoGraf*2 + 1, f2: filaGraf + altoGraf } });
+  }
+  filaGraf += altoGraf + 2;
+  grupos.forEach((gr, i)=>{
+    const delGrupo = resumenRubro.filter(x=> x.grupo === gr);
+    if(!delGrupo.length) return;
+    const f1 = delGrupo[0].fila, f2 = delGrupo[delGrupo.length-1].fila;
+    const lado = i % 2;
+    const alto = Math.max(12, Math.min(30, 6 + delGrupo.length * 2));
+    graficasG.push({ tipo:"bar", titulo: gr, cats: `${R(H_COMP)}$B$${f1}:$B$${f2}`, catsCache: delGrupo.map(x=> x.nombre),
+      series: [{ nombre:"Presupuesto", ref:`${R(H_COMP)}$${cTP}$${f1}:$${cTP}$${f2}`, color:"8C8C8C", cache: delGrupo.map(x=> x.tP) },
+               { nombre:"Real", ref:`${R(H_COMP)}$${cTR}$${f1}:$${cTR}$${f2}`, color:"12A57A", cache: delGrupo.map(x=> x.tR) }],
+      ancla: { c1: lado ? anchoGraf + 1 : 0, f1: filaGraf, c2: lado ? anchoGraf*2 + 1 : anchoGraf, f2: filaGraf + alto } });
+    if(lado) filaGraf += 32;
+  });
+  const hojaGraf = { nombre: H_GRAF, filas: gf, anchos: [24, 15, 15].concat(n > 1 ? datosMes.map(()=> 15) : []), graficas: graficasG };
+
+  // ================= Hoja: Recomendaciones (automáticas) =================
+  const rec = [];
+  rec.push([C("Recomendaciones para llegar bien a fin de mes", XS.titulo)]);
+  rec.push([C("Se arman solas con tus gastos reales de " + per.titulo + ".", XS.nota)]);
+  rec.push([]);
+  rec.push([C("Lo que pasó", XS.subtitulo)]);
+  const ideas = [];
+  if(verIngresos){
+    const rojos = datosMes.filter(d=> d.ingreso - (d.gastado - d.conAhorros) < 0);
+    if(rojos.length) ideas.push((rojos.length === n && n > 1 ? "Todos los meses" : rojos.map(d=> etiquetaMes([d.m, d.a])).join(", ")) + " terminaron en rojo: " + rojos.map(d=> etiquetaMes([d.m, d.a]) + " " + money(d.ingreso - (d.gastado - d.conAhorros))).join(" · ") + ". Se gastó más de lo que entró.");
+    else ideas.push("En todos los meses del periodo te alcanzó el ingreso. ¡Bien!");
+  }
+  const pasados = resumenRubro.filter(x=> x.grupo !== "Ahorro" && x.tP > 0 && x.tR > x.tP).sort((a,b)=> (b.tR-b.tP) - (a.tR-a.tP)).slice(0, 4);
+  if(pasados.length) ideas.push("Los rubros que más se pasaron: " + pasados.map(x=> x.nombre + " (" + money(x.tR - x.tP) + " de más)").join(", ") + ".");
+  const sinPresu = resumenRubro.filter(x=> x.tP === 0 && x.tR > 0 && x.grupo !== "Pagos de deuda").sort((a,b)=> b.tR - a.tR).slice(0, 4);
+  if(sinPresu.length) ideas.push("Hubo gastos sin presupuesto: " + sinPresu.map(x=> x.nombre + " (" + money(x.tR) + ")").join(", ") + ". Si se repiten, conviene darles un rubro.");
+  const pocoUso = resumenRubro.filter(x=> x.grupo !== "Fijo" && x.grupo !== "Ahorro" && x.tP > 0 && x.tR < x.tP*0.6).sort((a,b)=> (b.tP-b.tR) - (a.tP-a.tR)).slice(0, 4);
+  if(pocoUso.length) ideas.push("Rubros con presupuesto de sobra: " + pocoUso.map(x=> x.nombre + " (usó " + Math.round(x.tP ? x.tR/x.tP*100 : 0) + "%)").join(", ") + ". Puedes bajarlos y pasar ese dinero a lo que se pasa o al ahorro.");
+  const conAh = datosMes.reduce((t,d)=> t + d.conAhorros, 0);
+  if(conAh > 0) ideas.push("Pagaste " + money(conAh) + " con tus ahorros (fondo o metas). Recuerda reponerlos para no quedarte sin respaldo.");
+  const ahorro = resumenRubro.filter(x=> x.grupo === "Ahorro").reduce((t,x)=> t + x.tR, 0);
+  ideas.push(ahorro > 0 ? "Aportaste " + money(ahorro) + " a tus ahorros en el periodo." : "No se registraron aportes a ahorros en el periodo. Aunque sea poco, separa algo apenas llegue el ingreso.");
+  ideas.forEach((t, i)=> rec.push([C(i+1, XS.numero), C(t, XS.textoLargo)]));
+  rec.push([]);
+  rec.push([C("Qué hacer", XS.subtitulo)]);
+  ["Revisa la hoja 'Ajuste sugerido': propone un presupuesto según lo que de verdad gastas. La columna amarilla la puedes cambiar.",
+   "Paga primero lo importante: el día que llega el ingreso, separa los fijos, las deudas y el ahorro; lo demás se reparte con lo que queda.",
+   "Para los gastos pequeños del día a día (break, salidas, antojos) maneja un tope semanal: así no se acumulan sin darte cuenta.",
+   "Usa la hoja 'Ver un rubro' para mirar mes a mes el rubro que más te preocupa."
+  ].forEach((t, i)=> rec.push([C(String.fromCharCode(65+i), XS.numero), C(t, XS.textoLargo)]));
+  const hojaRec = { nombre:"Recomendaciones", filas: rec, anchos: [6, 110] };
+
+  // ================= Hoja: Ajuste sugerido =================
+  const redondear = (v, paso)=> Math.ceil(v / paso) * paso;
+  const ult = datosMes[datosMes.length - 1];
+  const aj = [];
+  aj.push([C("Presupuesto sugerido para llegar bien a fin de mes", XS.titulo)]);
+  aj.push([C("La columna Sugerido (amarilla) la puedes cambiar: el cambio y los totales se recalculan solos.", XS.nota)]);
+  aj.push([C("Ingreso mensual esperado", XS.subtitulo), C("", XS.normal), verIngresos ? C(ult.ingreso, XS.dineroEntrada) : C("—", XS.texto)]);
+  aj.push([]);
+  aj.push([C("Grupo",XS.encabezado), C("Rubro",XS.encabezado), C("Presupuesto actual",XS.encabezado), C("Promedio real por mes",XS.encabezado), C("Sugerido",XS.encabezado), C("Cambio",XS.encabezado), C("Por qué",XS.encabezado)]);
+  const aIni = 6;
+  const filasAj = resumenRubro.filter(x=> x.grupo !== "Pagos de deuda");
+  let sumSug = 0;
+  filasAj.forEach((x, i)=>{
+    const f = aIni + i;
+    const presuAct = Object.prototype.hasOwnProperty.call(ult.presu, x.nombre) ? ult.presu[x.nombre] : 0;
+    const prom = Math.round(x.tR / n);
+    let sug = presuAct, porque = "Va bien. Se mantiene.";
+    if(presuAct === 0 && prom > 0){ sug = redondear(prom, 5000); porque = "Gastas en promedio " + money(prom) + " al mes y no tiene presupuesto."; }
+    else if(presuAct === 0){ sug = 0; porque = "Sin uso en el periodo."; }
+    else if(x.grupo === "Ahorro"){ sug = Math.max(presuAct, prom); porque = prom > presuAct ? "Ahorraste más de lo planeado: ¡se puede subir!" : "Ahorro: se mantiene."; }
+    else if(x.grupo === "Fijo"){ if(prom > presuAct*1.02){ sug = redondear(prom, 1000); porque = "Se pagó más de lo presupuestado: ajustar a lo real."; } else porque = "Fijo. Se mantiene."; }
+    else if(prom > presuAct*1.05){ sug = redondear(prom, 5000); porque = "En promedio se pasa (" + money(prom) + "/mes): subirlo a lo real o recortar el gasto."; }
+    else if(prom < presuAct*0.8){ sug = redondear(prom*1.1, 5000); porque = "Usas menos de lo presupuestado: se deja un margen y lo demás queda libre."; }
+    sumSug += sug;
+    aj.push([C(x.grupo, XS.grupo), C(x.nombre, XS.texto), C(presuAct, XS.dinero), C(prom, XS.dinero), C(sug, XS.dineroEntrada), F(`E${f}-C${f}`, sug - presuAct, XS.dinero), C(porque, XS.textoLargo)]);
+  });
+  const aFin = aIni + filasAj.length - 1;
+  const sumC = filasAj.reduce((t,x)=> t + (Object.prototype.hasOwnProperty.call(ult.presu, x.nombre) ? ult.presu[x.nombre] : 0), 0);
+  aj.push([C("TOTAL", XS.textoTot), C("", XS.textoTot), F(`SUM(C${aIni}:C${aFin})`, sumC, XS.dineroTot), F(`SUM(D${aIni}:D${aFin})`, filasAj.reduce((t,x)=> t + Math.round(x.tR/n), 0), XS.dineroTot), F(`SUM(E${aIni}:E${aFin})`, sumSug, XS.dineroTot), F(`SUM(F${aIni}:F${aFin})`, sumSug - sumC, XS.dineroTot), C("", XS.textoTot)]);
+  if(verIngresos) aj.push([C("Te queda con el sugerido (ingreso − sugerido − pagos de deuda)", XS.textoTot), C("", XS.textoTot), C("", XS.textoTot), C("", XS.textoTot), F(`$C$3-E${aFin+1}-${Math.round(totalPagosDeuda())}`, ult.ingreso - sumSug - Math.round(totalPagosDeuda()), XS.dineroTot), C("", XS.textoTot), C("", XS.textoTot)]);
+  const hojaAj = { nombre:"Ajuste sugerido", filas: aj, anchos: [22, 26, 17, 19, 15, 14, 70], congelar: { col: 2, fila: 5 },
+    colores: [{ rango:`F${aIni}:F${Math.max(aIni, aFin)}`, formula:`F${aIni}>0`, estilo:2 }, { rango:`F${aIni}:F${Math.max(aIni, aFin)}`, formula:`F${aIni}<0`, estilo:1 }] };
+
+  // ================= Deudas y Ahorros =================
+  const enc2 = arr=> arr.map(t=> C(t, XS.encabezado));
+  const filasDeudas = [enc2(["Nombre","Deuda inicial","Saldo actual","Pago mensual","% pagado","Meses restantes"])];
+  (verDeudas ? state.deudas : []).forEach(d=>{
+    filasDeudas.push([C(d.nombre, XS.texto), C(Math.round(d.inicial), XS.dinero), C(Math.round(d.saldo), XS.dinero), C(Math.round(d.pago), XS.dinero), C(d.inicial>0 ? (1 - d.saldo/d.inicial) : 0, XS.pct), C(d.pago>0 ? Math.ceil(d.saldo/d.pago) : "", XS.numero)]);
+  });
+  const filasMetas = [enc2(["Meta","Objetivo","Ahorrado","Falta","% avance","Fecha objetivo"])];
+  state.metas.forEach(m=> filasMetas.push([C(m.nombre, XS.texto), C(Math.round(m.objetivo), XS.dinero), C(Math.round(m.ahorrado), XS.dinero), C(Math.round(Math.max(0, m.objetivo - m.ahorrado)), XS.dinero), C(m.objetivo>0 ? m.ahorrado/m.objetivo : 0, XS.pct), C(m.fecha||"", XS.texto)]));
+  filasMetas.push([]);
+  filasMetas.push([C("Fondo de emergencia", XS.subtitulo)]);
+  filasMetas.push([C("Meses de cobertura", XS.texto), C(state.fondoEmergencia.meses||0, XS.numero)]);
+  filasMetas.push([C("Ahorrado", XS.texto), C(Math.round(state.fondoEmergencia.ahorrado||0), XS.dinero)]);
+  filasMetas.push([C("Objetivo", XS.texto), C(Math.round(totalPresupuestado()*(state.fondoEmergencia.meses||0)), XS.dinero)]);
+
+  return [
+    hojaRes, hojaRubro, hojaRec, hojaComp, hojaGraf, hojaAj,
+    { nombre:H_GASTOS, filas: filasGastos, anchos:[12, 7, 7, 28, 14, 34, 30], congelar:{ col:0, fila:1 }, filtro:`A1:G${filasGastos.length}` },
+    { nombre:"Deudas", filas: filasDeudas, anchos:[26, 15, 15, 15, 10, 15] },
+    { nombre:"Ahorros", filas: filasMetas, anchos:[26, 15, 15, 15, 10, 15] }
+  ];
 }
 
 async function exportXLSX(){
   try{
     const per = ccPeriodoExportacion();
     if(!per) return;
-    const meses = per.meses;
-    const enPeriodo = new Set(meses.map(([m,a])=> m+"|"+a));
-    const gastosPeriodo = state.gastos.filter(g=> enPeriodo.has(g.mes+"|"+g.anio));
-    const hojas = [];
-
-    // Ingreso y gasto de cada mes del periodo (el ingreso, con lo que tenía ESE mes).
-    const ingresoDe = (m,a)=>{
-      const snap = ccResolverSnapshotIngresoPrincipalPara(m, a);
-      const oc = (state.ingresosOcasionales||[]).filter(x=>x.mes===m && x.anio===a).reduce((t,x)=>t+(x.monto||0),0);
-      return (snap.monto||0) + oc;
-    };
-    const verIngresos = window.ccPuedeVerIngresos !== false;
-    const ingresoPeriodo = meses.reduce((t,[m,a])=> t + ingresoDe(m,a), 0);
-    const gastadoPeriodo = gastosPeriodo.reduce((t,g)=> t + (g.monto||0), 0);
-    const conAhorrosPeriodo = gastosPeriodo.filter(g=> g.pagadoCon).reduce((t,g)=> t + (g.monto||0), 0);
-
-    // 1. Resumen
-    const sob = sobrante();
-    const filasResumen = [
-      ["Cuentas Claras · Resumen"],
-      ["Generado", new Date().toLocaleString("es-CO")],
-      ["Periodo", per.titulo],
-      ["Meses", meses.length],
-      [],
-      ["Ingreso del periodo", verIngresos ? Math.round(ingresoPeriodo) : "—"],
-      ["Gastado en el periodo", Math.round(gastadoPeriodo)],
-      ["Pagado con ahorros (fondo o metas)", Math.round(conAhorrosPeriodo)],
-      ["Disponible (ingreso − gastado sin lo pagado con ahorros)", verIngresos ? Math.round(ingresoPeriodo - (gastadoPeriodo - conAhorrosPeriodo)) : "—"],
-      ["Cantidad de gastos", gastosPeriodo.length],
-      [],
-      ["Presupuesto de hoy (mensual)"],
-      ["Ingreso mensual", verIngresos ? Math.round(state.ingreso) : "—"],
-      ["Total gastos fijos", Math.round(totalFijos())],
-      ["Sobrante a repartir", verIngresos ? Math.round(sob) : "—"],
-      ["Total presupuestado (incluye pagos de deuda)", Math.round(totalPresupuestado()+totalPagosDeuda())],
-      [],
-      ["Cómo está hoy"],
-      ["Deuda pendiente", ccVerDeudasPermitido() ? Math.round(totalDeuda()) : "—"],
-      ["Ahorrado en metas", Math.round(totalAhorradoMetas())],
-      ["Fondo de emergencia (ahorrado)", Math.round(state.fondoEmergencia.ahorrado)],
-      ["Fondo de emergencia (objetivo)", Math.round(totalPresupuestado()*(state.fondoEmergencia.meses||0))]
-    ];
-    hojas.push({nombre:"Resumen", filas:filasResumen});
-
-    // 2. Presupuesto vs. lo gastado en el periodo
-    const n = meses.length;
-    const filasPresu = [["Rubro","Tipo","Prioridad","Cálculo","Cantidad","Monto mensual",
-      n===1 ? "Gastado "+per.titulo : "Presupuesto del periodo ("+n+" meses)", ...(n===1 ? [] : ["Gastado en el periodo"]), "Diferencia"]];
-    const gastadoRubro = {};
-    gastosPeriodo.forEach(g=>{ gastadoRubro[g.rubro] = (gastadoRubro[g.rubro]||0) + (g.monto||0); });
-    state.rubros.slice().sort((a,b)=>a.prioridad-b.prioridad).forEach(r=>{
-      const m = Math.round(montoRubro(r));
-      const real = Math.round(gastadoRubro[r.nombre]||0);
-      const fila = [ccNombreRubroVisible(r.nombre), r.tipo, r.prioridad,
-        r.modo==="valor"?"Valor fijo":(r.modo==="pctIngreso"?"% del total del dinero":"% del sobrante"),
-        r.modo==="valor"?Math.round(r.valor):r.pct, m];
-      if(n===1) fila.push(real, m-real); else fila.push(m*n, real, m*n-real);
-      filasPresu.push(fila);
-    });
-    hojas.push({nombre:"Presupuesto", filas:filasPresu, filtro:true});
-
-    // 3. Gastos del periodo, uno por fila
-    const filasGastos = [["Fecha","Mes","Año","Rubro","Monto","Nota","Pagado con"]];
-    gastosPeriodo.slice().sort((a,b)=> (Number(a.anio)*100+MESES.indexOf(a.mes)) - (Number(b.anio)*100+MESES.indexOf(b.mes)) || (a.fecha||"").localeCompare(b.fecha||""))
-      .forEach(g=> filasGastos.push([g.fecha, g.mes, g.anio, ccNombreRubroVisible(g.rubro), Math.round(g.monto), g.nota,
-        g.pagadoCon === "fondo" ? "Fondo de emergencia" : (g.pagadoCon === "meta" ? "Meta: " + (g.pagadoConNombre||"") : "Dinero disponible")]));
-    hojas.push({nombre:"Gastos", filas:filasGastos, filtro:true});
-
-    // 4. Comparativo mes a mes (solo si el periodo tiene más de un mes)
-    if(n > 1){
-      const etiquetas = meses.map(([m,a])=> m+" "+a);
-      const filasComp = [["Rubro","Tipo","Presupuesto mensual"].concat(etiquetas).concat(["Total"])];
-      state.rubros.slice().sort((a,b)=>a.prioridad-b.prioridad).forEach(r=>{
-        const serie = meses.map(([m,a])=> Math.round(realPorRubro(r.nombre, m, a)));
-        filasComp.push([ccNombreRubroVisible(r.nombre), r.tipo, Math.round(montoRubro(r))].concat(serie).concat([serie.reduce((t,v)=>t+v,0)]));
-      });
-      const totMes = meses.map(([m,a])=> Math.round(totalRealMes(m, a)));
-      filasComp.push(["TOTAL","",Math.round(totalPresupuestado())].concat(totMes).concat([totMes.reduce((t,v)=>t+v,0)]));
-      if(verIngresos){
-        const ingMes = meses.map(([m,a])=> Math.round(ingresoDe(m,a)));
-        filasComp.push(["INGRESO","",""].concat(ingMes).concat([ingMes.reduce((t,v)=>t+v,0)]));
-      }
-      hojas.push({nombre:"Comparativo", filas:filasComp, filtro:true});
-    }
-
-    // 5. Deudas
-    const filasDeudas = [["Nombre","Deuda inicial","Saldo actual","Pago mensual","% pagado","Meses restantes"]];
-    (ccVerDeudasPermitido() ? state.deudas : []).forEach(d=>{
-      const pagado = d.inicial>0 ? Math.round((1-d.saldo/d.inicial)*1000)/10 : 0;
-      filasDeudas.push([d.nombre, Math.round(d.inicial), Math.round(d.saldo), Math.round(d.pago), pagado,
-        d.pago>0 ? Math.ceil(d.saldo/d.pago) : ""]);
-    });
-    hojas.push({nombre:"Deudas", filas:filasDeudas, filtro:true});
-
-    // 6. Ahorros
-    const filasMetas = [["Meta","Objetivo","Ahorrado","Falta","% avance","Fecha objetivo"]];
-    state.metas.forEach(m=>{
-      filasMetas.push([m.nombre, Math.round(m.objetivo), Math.round(m.ahorrado),
-        Math.round(Math.max(0,m.objetivo-m.ahorrado)),
-        m.objetivo>0 ? Math.round(m.ahorrado/m.objetivo*1000)/10 : 0, m.fecha||""]);
-    });
-    filasMetas.push([]);
-    filasMetas.push(["Fondo de emergencia","Meses de cobertura", state.fondoEmergencia.meses]);
-    filasMetas.push(["","Ahorrado", Math.round(state.fondoEmergencia.ahorrado)]);
-    filasMetas.push(["","Objetivo", Math.round(totalPresupuestado()*(state.fondoEmergencia.meses||0))]);
-    hojas.push({nombre:"Ahorros", filas:filasMetas, filtro:true});
-
-    const blob = construirXLSX(hojas);
+    const blob = construirXLSXPro(ccHojasExcel(per));
     const buffer = await blob.arrayBuffer();
     const base64 = ccArrayBufferABase64(buffer);
     await downloadFileBase64(`cuentas_claras_${per.archivo}.xlsx`, base64, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "Cuentas Claras", "");
@@ -8315,7 +8764,7 @@ function ccAjustarAporteEditado(g, montoNuevo, fechaNueva){
 // Lo que se ha ahorrado de verdad en el mes: gastos del rubro de Ahorro y aportes
 // (sin contar lo que se pagó usando ahorros, que no es ahorro nuevo).
 function ccAhorradoRealMes(mes, anio){
-  const nombres = new Set(state.rubros.filter(r=> r.tipo === "Ahorro").map(r=> r.nombre));
+  const nombres = new Set(ccRubrosMes(mes, anio).filter(r=> r.tipo === "Ahorro").map(r=> r.nombre));
   return state.gastos.filter(g=> !g.pagadoCon && (g.aporteA || nombres.has(g.rubro)) && g.mes === mes && g.anio === anio)
     .reduce((s,g)=> s + (g.monto||0), 0);
 }
@@ -8327,7 +8776,7 @@ function ccAhorroDelMes(){
 }
 function ahorroDisponibleMensual(){
   // suma de los rubros tipo "Ahorro" según el presupuesto
-  return state.rubros.filter(r=>r.tipo==="Ahorro").reduce((s,r)=>s+montoRubro(r),0);
+  return ccRubros().filter(r=>r.tipo==="Ahorro").reduce((s,r)=>s+montoRubro(r),0);
 }
 function totalComprometidoAhorro(){
   // cuánto pides mensual entre fondo de emergencia + aportes de metas
@@ -9927,7 +10376,7 @@ function ccTocaAvisoAhorro(){
   return hoy === reg.primero ? "primero" : "segundo";
 }
 function ccHayVentanaAbierta(){
-  return ["ccLock","ccWelcome","ccTerminos","ccAyuda","ccConfirmModal","ccCodigoAccesoModal","ccAvisoAhorro"].some(id=>{
+  return ["ccLock","ccWelcome","ccTerminos","ccAyuda","ccConfirmModal","ccCodigoAccesoModal","ccAvisoAhorro","ccAvisoMes"].some(id=>{
     const el = document.getElementById(id);
     return el && el.style.display !== "none" && getComputedStyle(el).display !== "none";
   }) || !!document.getElementById("ccModalDiferencias") || !!document.getElementById("modalAbonoCapital");
