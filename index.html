@@ -2531,6 +2531,14 @@ function ccAplicarElecciones(r, cambiados, elecciones, porDefecto){
 function ccUnir3(base, local, nube){
   const copia = v=> JSON.parse(JSON.stringify(v));
   const igual = (a, b)=> ccJSONEstable(a) === ccJSONEstable(b);
+  { // Si un lado renombró un rubro, el nombre nuevo se aplica al presupuesto de los meses pasados de todos los lados
+    const ren = Object.assign({}, ccRenombresDeRubros(base, nube), ccRenombresDeRubros(base, local));
+    if(Object.keys(ren).length){
+      const aplicar = x=>{ if(!x || !x.presupuestoMeses) return x; const y = Object.assign({}, x, { presupuestoMeses: copia(x.presupuestoMeses) });
+        Object.values(y.presupuestoMeses).forEach(p=> (p.rubros||[]).forEach(rr=>{ if(ren[rr.nombre]) rr.nombre = ren[rr.nombre]; })); return y; };
+      base = aplicar(base); local = aplicar(local); nube = aplicar(nube);
+    }
+  }
   const r = copia(nube);
   r.mesActivo = local.mesActivo; r.anioActivo = local.anioActivo;
   r.fondoEmergencia = r.fondoEmergencia || {};
@@ -2695,7 +2703,6 @@ function hidratar(parsed, base){
   { const pm = {}; const orig = (s.presupuestoMeses && typeof s.presupuestoMeses === "object" && !Array.isArray(s.presupuestoMeses)) ? s.presupuestoMeses : {};
     Object.keys(orig).forEach(k=>{ if(/^\d{4}-\d{2}$/.test(k) && orig[k] && Array.isArray(orig[k].rubros)) pm[k] = { rubros: ccRubrosSinNombresRepetidos(orig[k].rubros.map(r=> normalizarRubro(r, s.ingreso))) }; });
     s.presupuestoMeses = pm; }
-  ccCongelarPresupuestosPasados(s);
   s.alarmas = Array.isArray(s.alarmas) && s.alarmas.length
     ? s.alarmas.map(normalizarAlarma)
     : (s.alarma ? [normalizarAlarma(s.alarma)] : [nuevaAlarma("Recordatorio")]);
@@ -2920,8 +2927,17 @@ function ccConfirmModalResolver(valor){
 function ccMesKey(mes, anio){ return Number(anio) + "-" + String(MESES.indexOf(mes)+1).padStart(2,"0"); }
 function ccMesKeyHoy(){ const d = new Date(); return d.getFullYear() + "-" + String(d.getMonth()+1).padStart(2,"0"); }
 function ccEsMesPasado(mes, anio){ return MESES.includes(mes) && Number(anio) > 0 && ccMesKey(mes, anio) < ccMesKeyHoy(); }
+var ccMesCongelado = null, ccEstadoCongelado = null;
+function ccAsegurarCongelado(){
+  try{
+    const hoy = ccMesKeyHoy();
+    if(ccMesCongelado === hoy && ccEstadoCongelado === state) return;
+    ccMesCongelado = hoy; ccEstadoCongelado = state;
+    ccCongelarPresupuestosPasados(state);
+  }catch(e){}
+}
 function ccRubrosMes(mes, anio, s){
-  s = s || state;
+  if(!s){ ccAsegurarCongelado(); s = state; }
   if(!MESES.includes(mes) || !(Number(anio) > 0)) return s.rubros;
   const k = ccMesKey(mes, anio);
   const p = s.presupuestoMeses && s.presupuestoMeses[k];
@@ -2998,6 +3014,13 @@ function montoRubroPorNombre(nombre){
 function totalPresupuestado(){
   return ccRubros().reduce((s,r)=> s + montoRubro(r), 0);
 }
+// Presupuesto de HOY (sin importar qué mes se esté mirando arriba).
+function totalPresupuestadoVigente(){
+  if(ccRubros() === state.rubros && ccEnMesActualSeguro()) return totalPresupuestado();
+  const h = new Date();
+  return ccMontosRubrosMes(MESES[h.getMonth()], h.getFullYear()).reduce((t,x)=> t + x.monto, 0);
+}
+function ccEnMesActualSeguro(){ const h = new Date(); return state.mesActivo === MESES[h.getMonth()] && Number(state.anioActivo) === h.getFullYear(); }
 function realPorRubro(nombre, mes, anio){
   return state.gastos.filter(g =>
       g.rubro===nombre &&
@@ -3665,6 +3688,7 @@ function renderTopbar(){
       selA.dataset.filled = "1";
       selA.addEventListener("change", e=>{
         state.anioActivo = Number(e.target.value);
+        editingRubroIdx = null;
         chartState.inicio.pick = null;
         chartState.gastos.pick = null;
         chartState.inicio.tortaPick = null;
@@ -3681,6 +3705,7 @@ function renderTopbar(){
     sel.dataset.filled = "1";
     sel.addEventListener("change", e=>{
       state.mesActivo = e.target.value;
+      editingRubroIdx = null;
       chartState.inicio.tortaPick = null;
       chartState.gastos.tortaPick = null;
       ccSyncFiltroPendiente = true; saveState(); renderAll();
@@ -3727,11 +3752,11 @@ function escalaBonita(v){
 function fillChartSelect(id, key){
   const sel = document.getElementById(id);
   const opciones = ['<option value="Todos">Todos los rubros</option>']
-    .concat(state.rubros.slice().sort((a,b)=>a.prioridad-b.prioridad)
+    .concat(ccRubrosUnion().slice().sort((a,b)=>a.prioridad-b.prioridad)
       .map(r=>`<option value="${esc(r.nombre)}">${esc(r.nombre)}</option>`));
   const prev = chartState[key].rubro;
   sel.innerHTML = opciones.join("");
-  sel.value = state.rubros.some(r=>r.nombre===prev) || prev==="Todos" ? prev : "Todos";
+  sel.value = ccRubrosUnion().some(r=>r.nombre===prev) || prev==="Todos" ? prev : "Todos";
   chartState[key].rubro = sel.value;
   if(!sel.dataset.bound){
     sel.dataset.bound = "1";
@@ -4630,13 +4655,15 @@ function renderPresupuesto(){
   const cont = document.getElementById("rubroGroups");
   cont.innerHTML = "";
   // Aviso de qué mes se está editando
-  if(ccEditandoMesPasado() || ccEsMesFuturo()){
+  if(ccEditandoMesPasado() || ccEsMesFuturo() || ccEsMesPasado(state.mesActivo, state.anioActivo)){
     const av = document.createElement("div");
     av.id = "ccAvisoPresuMes";
     av.style.cssText = "margin:0 0 12px; padding:10px 13px; border-radius:12px; background:#FFF4E6; border:1px solid #F0D8A8; color:#8A5A1F; font-size:13px; font-weight:700; line-height:1.45;";
     av.textContent = ccEditandoMesPasado()
       ? "✏️ Estás editando el presupuesto de " + ccMesTexto(state.mesActivo, state.anioActivo) + ". Los cambios solo aplican a ese mes."
-      : "ℹ️ Estás viendo " + ccMesTexto(state.mesActivo, state.anioActivo) + ". Los cambios en los rubros aplican desde el mes actual en adelante.";
+      : ccEsMesPasado(state.mesActivo, state.anioActivo)
+        ? "ℹ️ " + ccMesTexto(state.mesActivo, state.anioActivo) + " no tiene un presupuesto guardado: aquí ves el actual, y los cambios aplican desde el mes actual en adelante."
+        : "ℹ️ Estás viendo " + ccMesTexto(state.mesActivo, state.anioActivo) + ". Los cambios en los rubros aplican desde el mes actual en adelante.";
     cont.appendChild(av);
   }
 
@@ -4887,6 +4914,12 @@ function saveRubroEdit(idx){
   if(ccRubroNombreRepetido(nombre, idx)){ toast("Ya existe un rubro con ese nombre."); return; }
   const lista = ccRubros();
   const oldNombre = lista[idx].nombre;
+  if(oldNombre.trim().toLowerCase() !== nombre.trim().toLowerCase()){
+    const n = nombre.trim().toLowerCase();
+    const enUso = [state.rubros].concat(Object.values(state.presupuestoMeses||{}).map(p=> p.rubros||[]))
+      .some(arr=> arr.some(x=> String(x.nombre||"").trim().toLowerCase() === n));
+    if(enUso){ toast("Ya hay un rubro llamado \"" + nombre + "\" en otro mes. Usa otro nombre."); return; }
+  }
   lista[idx] = {
     nombre, tipo, prioridad, modo,
     valor: modo==="valor" ? cant : 0,
@@ -4923,8 +4956,13 @@ async function deleteRubro(idx){
       ? "Se quitará \"" + r.nombre + "\" solo del presupuesto de " + mesTxt + ". Los demás meses no cambian."
       : "Se quitará \"" + r.nombre + "\" del presupuesto desde " + ccMesTexto(MESES[new Date().getMonth()], new Date().getFullYear()) + " en adelante. Los meses anteriores quedan como estaban en tu historial.")
     + (n ? " Este mes tiene " + n + " gasto" + (n===1?"":"s") + " en este rubro: se conservan." : "");
+  const mesCap = state.mesActivo, anioCap = state.anioActivo, nombreCap = r.nombre;
   if(!(await ccConfirmAsync(msg))){ renderPresupuesto(); return; }
-  lista.splice(idx,1);
+  // Mientras estaba abierto el aviso pudo llegar una sincronización: se busca de nuevo.
+  const listaAhora = ccRubrosMes(mesCap, anioCap);
+  const iAhora = listaAhora.findIndex(x=> x.nombre === nombreCap);
+  if(iAhora < 0){ renderAll(); return; }
+  listaAhora.splice(iAhora,1);
   editingRubroIdx = null;
   saveState();
   renderAll();
@@ -5080,7 +5118,15 @@ function ccCerrarPickerRubro(){
 }
 function fillRubroSelects(){
   // Selector de gasto MANUAL: excluye los rubros Fijos (esos van solo por interruptor), ordenado por uso
-  const noFijos = ccOrdenarPorUso(ccRubrosUnion().filter(r=>r.tipo!=="Fijo"));
+  let noFijos = ccOrdenarPorUso(ccRubrosUnion().filter(r=>r.tipo!=="Fijo"));
+  { // conservar el rubro que ya estaba elegido aunque no esté en el mes que se mira
+    const prev = (document.getElementById("gRubro")||{}).value;
+    if(prev && !noFijos.some(r=> r.nombre === prev)){
+      const enOtro = [state.rubros].concat(Object.values(state.presupuestoMeses||{}).map(p=> p.rubros||[]))
+        .map(arr=> arr.find(x=> x.nombre === prev && x.tipo !== "Fijo")).find(Boolean);
+      if(enOtro) noFijos = noFijos.concat([enOtro]);
+    }
+  }
   ccRubrosParaPicker = noFijos;   // lista que usa el buscador de rubro
   const gR = document.getElementById("gRubro");
   const prevG = gR.value;
@@ -5092,12 +5138,15 @@ function fillRubroSelects(){
   ccActualizarBotonRubro();
 
   // Filtro de la lista: muestra TODOS (para poder ver también los fijos registrados), también por uso
-  const optsTodos = ccOrdenarPorUso(ccRubrosUnion())
-    .map(r=>`<option value="${esc(r.nombre)}">${ccIconoRubro(r)} ${esc(r.nombre)}</option>`).join("");
+  const unionF = ccRubrosUnion();
+  const extraF = [...new Set(state.gastos.filter(g=> g.mes === state.mesActivo && g.anio === state.anioActivo && !unionF.some(r=> r.nombre === g.rubro)).map(g=> g.rubro))];
+  const optsTodos = ccOrdenarPorUso(unionF)
+    .map(r=>`<option value="${esc(r.nombre)}">${ccIconoRubro(r)} ${esc(r.nombre)}</option>`).join("")
+    + extraF.map(n=>`<option value="${esc(n)}">${ccIconoPorNombreRubro(n)} ${esc(n)}</option>`).join("");
   const fR = document.getElementById("filtroRubro");
   const prevF = fR.value || "Todos";
   fR.innerHTML = `<option value="Todos">Todos los rubros</option>` + optsTodos;
-  fR.value = (prevF==="Todos" || ccRubrosUnion().some(r=>r.nombre===prevF)) ? prevF : "Todos";
+  fR.value = (prevF==="Todos" || unionF.some(r=>r.nombre===prevF) || extraF.includes(prevF)) ? prevF : "Todos";
 }
 
 function fillMesAnioSelects(){
@@ -5266,6 +5315,7 @@ function ccIrAlMesActual(){
   const h = new Date();
   state.mesActivo = MESES[h.getMonth()];
   state.anioActivo = h.getFullYear();
+  editingRubroIdx = null;
   chartState.inicio.pick = null; chartState.gastos.pick = null;
   chartState.inicio.tortaPick = null; chartState.gastos.tortaPick = null;
   ccSyncFiltroPendiente = true;
@@ -5275,6 +5325,7 @@ function ccIrAlMesActual(){
 function ccCerrarAvisoMes(){ const m = document.getElementById("ccAvisoMes"); if(m) m.remove(); }
 function ccPreguntarSeguirEnMes(){
   if(ccEnMesActual() || document.getElementById("ccAvisoMes")) return;
+  if(ccHayVentanaAbierta()){ setTimeout(ccPreguntarSeguirEnMes, 1500); return; }
   const h = new Date();
   const mesVisto = ccMesTexto(state.mesActivo, state.anioActivo);
   const mesHoy = ccMesTexto(MESES[h.getMonth()], h.getFullYear());
@@ -5745,6 +5796,7 @@ async function toggleGastoFijo(nombreRubro){
       rubro: nombreRubro, monto: valor, nota: "Gasto fijo",
       origenFijo: nombreRubro
     });
+    ccRecordatoriosCumplidos();
     saveState();
     renderGastosFijos();
     renderGastos();
@@ -6555,7 +6607,23 @@ function construirXLSXPro(hojas){
 /* Arma todas las hojas del Excel del periodo elegido. Cada mes usa SUS rubros
    (el presupuesto que tenía ese mes); un rubro borrado en un mes no aparece ahí. */
 function ccHojasExcel(per){
-  const meses = per.meses, n = meses.length;
+  // Sin meses que aún no llegan ni meses vacíos al principio o al final del periodo
+  // (ej. "Año": no se cuentan enero–agosto si se empezó a usar en septiembre).
+  let meses = per.meses.slice();
+  { const hoyK = ccMesKeyHoy();
+    const conGastos = ([m,a])=> state.gastos.some(g=> g.mes === m && g.anio === a);
+    const recorte = meses.filter(([m,a])=> ccMesKey(m, a) <= hoyK);
+    while(recorte.length > 1 && !conGastos(recorte[0])) recorte.shift();
+    while(recorte.length > 1 && !conGastos(recorte[recorte.length-1])) recorte.pop();
+    if(recorte.length && recorte.length !== meses.length){
+      meses = recorte;
+      per = Object.assign({}, per, { titulo: meses.length === 1 ? meses[0][0] + " " + meses[0][1] : meses[0][0] + " " + meses[0][1] + " a " + meses[meses.length-1][0] + " " + meses[meses.length-1][1] });
+    } }
+  const n = meses.length;
+  const nAct = Math.max(1, meses.filter(([m,a])=> state.gastos.some(g=> g.mes === m && g.anio === a)).length);
+  // Los nombres de rubro se buscan tal cual (sin que <, >, =, *, ? cambien la búsqueda)
+  const critTxt = ref=> `SUBSTITUTE(SUBSTITUTE(SUBSTITUTE(${ref},"~","~~"),"*","~*"),"?","~?")`;
+  const crit = ref=> `"="&${critTxt(ref)}`;
   const enPeriodo = new Set(meses.map(([m,a])=> m + "|" + a));
   const gastosPeriodo = state.gastos.filter(g=> enPeriodo.has(g.mes + "|" + g.anio))
     .slice().sort((a,b)=> (Number(a.anio)*100+MESES.indexOf(a.mes)) - (Number(b.anio)*100+MESES.indexOf(b.mes)) || (a.fecha||"").localeCompare(b.fecha||""));
@@ -6631,7 +6699,7 @@ function ccHojasExcel(per){
       tP += p || 0; tR += real;
       porMes.push({ p, real });
       row.push(tienePresu ? C(p, XS.dinero) : C("", XS.vacio));
-      row.push(F(`SUMIFS(${rngG("E")},${rngG("D")},$B${fila},${rngG("B")},"${dm.m}",${rngG("C")},${dm.a})`, real, XS.dinero));
+      row.push(F(`SUMIFS(${rngG("E")},${rngG("D")},${crit("$B" + fila)},${rngG("B")},"${dm.m}",${rngG("C")},${dm.a})`, real, XS.dinero));
     });
     const sumaCols = (fn)=> datosMes.map((_, j)=> fn(j) + fila).join("+");
     const esAhorro = rb.grupo === "Ahorro";
@@ -6709,7 +6777,7 @@ function ccHojasExcel(per){
   // ================= Hoja: Ver un rubro (lista desplegable + gráfica que cambia) =================
   const inicial = resumenRubro.slice().sort((x,y)=> y.tR - x.tR)[0] || { nombre:"", porMes: datosMes.map(()=> ({ p:0, real:0 })), tP:0, tR:0, grupo:"", estado:"" };
   const rangoComp = (col)=> `${R(H_COMP)}$${col}$${filaIni}:$${col}$${Math.max(filaIni, filaFin)}`;
-  const buscar = (col)=> `IFERROR(INDEX(${rangoComp(col)},MATCH($B$4,${rangoComp("B")},0)),0)`;
+  const buscar = (col)=> `IFERROR(INDEX(${rangoComp(col)},MATCH(${critTxt("$B$4")},${rangoComp("B")},0)),0)`;
   const vr = [];
   vr.push([C("Ver un rubro", XS.titulo)]);
   vr.push([C("Elige un rubro en la casilla amarilla (lista desplegable) y la tabla y la gráfica cambian solas.", XS.nota)]);
@@ -6725,11 +6793,11 @@ function ccHojasExcel(per){
   const vFin = vIni + n - 1;
   vr.push([C("TOTAL", XS.textoTot), F(`SUM(B${vIni}:B${vFin})`, inicial.tP, XS.dineroTot), F(`SUM(C${vIni}:C${vFin})`, inicial.tR, XS.dineroTot), F(`B${vFin+1}-C${vFin+1}`, inicial.tP - inicial.tR, XS.dineroTot)]);
   vr.push([]);
-  vr.push([C("Grupo", XS.texto), F(`IFERROR(INDEX(${rangoComp("A")},MATCH($B$4,${rangoComp("B")},0)),"")`, inicial.grupo, XS.texto)]);
-  vr.push([C("Promedio real por mes", XS.texto), F(`C${vFin+1}/${n}`, n ? inicial.tR/n : 0, XS.dinero)]);
+  vr.push([C("Grupo", XS.texto), F(`IFERROR(INDEX(${rangoComp("A")},MATCH(${critTxt("$B$4")},${rangoComp("B")},0)),"")`, inicial.grupo, XS.texto)]);
+  vr.push([C("Promedio real por mes", XS.texto), F(`C${vFin+1}/${nAct}`, inicial.tR/nAct, XS.dinero)]);
   vr.push([C("% usado del presupuesto", XS.texto), F(`IF(B${vFin+1}=0,"",C${vFin+1}/B${vFin+1})`, inicial.tP ? inicial.tR/inicial.tP : "", XS.pct)]);
-  vr.push([C("Estado", XS.texto), F(`IFERROR(INDEX(${rangoComp(cEst)},MATCH($B$4,${rangoComp("B")},0)),"")`, inicial.estado, XS.texto)]);
-  vr.push([C("Movimientos en el periodo", XS.texto), F(`COUNTIFS(${rngG("D")},$B$4)`, gastosPeriodo.filter(g=> nombreV(g.rubro) === inicial.nombre).length, XS.numero)]);
+  vr.push([C("Estado", XS.texto), F(`IFERROR(INDEX(${rangoComp(cEst)},MATCH(${critTxt("$B$4")},${rangoComp("B")},0)),"")`, inicial.estado, XS.texto)]);
+  vr.push([C("Movimientos en el periodo", XS.texto), F(`COUNTIFS(${rngG("D")},${crit("$B$4")})`, gastosPeriodo.filter(g=> nombreV(g.rubro) === inicial.nombre).length, XS.numero)]);
   const hojaRubro = { nombre: H_RUBRO, filas: vr, anchos: [28, 18, 16, 16], listas: rubros.length ? [{ celda:"B4", origen: rangoComp("B") }] : [],
     colores: [{ rango:`C${vIni}:C${vFin}`, formula:`AND(B${vIni}>0,C${vIni}>B${vIni})`, estilo:0 }],
     graficas: [{ tipo:"col", titulo:"Rubro elegido: presupuesto vs real por mes", cats:`${R(H_RUBRO)}$A$${vIni}:$A$${vFin}`, catsCache: datosMes.map(d=> etiquetaMes([d.m, d.a])),
@@ -6832,7 +6900,7 @@ function ccHojasExcel(per){
   filasAj.forEach((x, i)=>{
     const f = aIni + i;
     const presuAct = Object.prototype.hasOwnProperty.call(ult.presu, x.nombre) ? ult.presu[x.nombre] : 0;
-    const prom = Math.round(x.tR / n);
+    const prom = Math.round(x.tR / nAct);
     let sug = presuAct, porque = "Va bien. Se mantiene.";
     if(presuAct === 0 && prom > 0){ sug = redondear(prom, 5000); porque = "Gastas en promedio " + money(prom) + " al mes y no tiene presupuesto."; }
     else if(presuAct === 0){ sug = 0; porque = "Sin uso en el periodo."; }
@@ -6845,8 +6913,9 @@ function ccHojasExcel(per){
   });
   const aFin = aIni + filasAj.length - 1;
   const sumC = filasAj.reduce((t,x)=> t + (Object.prototype.hasOwnProperty.call(ult.presu, x.nombre) ? ult.presu[x.nombre] : 0), 0);
-  aj.push([C("TOTAL", XS.textoTot), C("", XS.textoTot), F(`SUM(C${aIni}:C${aFin})`, sumC, XS.dineroTot), F(`SUM(D${aIni}:D${aFin})`, filasAj.reduce((t,x)=> t + Math.round(x.tR/n), 0), XS.dineroTot), F(`SUM(E${aIni}:E${aFin})`, sumSug, XS.dineroTot), F(`SUM(F${aIni}:F${aFin})`, sumSug - sumC, XS.dineroTot), C("", XS.textoTot)]);
-  if(verIngresos) aj.push([C("Te queda con el sugerido (ingreso − sugerido − pagos de deuda)", XS.textoTot), C("", XS.textoTot), C("", XS.textoTot), C("", XS.textoTot), F(`$C$3-E${aFin+1}-${Math.round(totalPagosDeuda())}`, ult.ingreso - sumSug - Math.round(totalPagosDeuda()), XS.dineroTot), C("", XS.textoTot), C("", XS.textoTot)]);
+  aj.push([C("TOTAL", XS.textoTot), C("", XS.textoTot), F(`SUM(C${aIni}:C${aFin})`, sumC, XS.dineroTot), F(`SUM(D${aIni}:D${aFin})`, filasAj.reduce((t,x)=> t + Math.round(x.tR/nAct), 0), XS.dineroTot), F(`SUM(E${aIni}:E${aFin})`, sumSug, XS.dineroTot), F(`SUM(F${aIni}:F${aFin})`, sumSug - sumC, XS.dineroTot), C("", XS.textoTot)]);
+  const pagosD = verDeudas ? Math.round(totalPagosDeuda()) : 0;
+  if(verIngresos) aj.push([C(verDeudas ? "Te queda con el sugerido (ingreso − sugerido − pagos de deuda)" : "Te queda con el sugerido (ingreso − sugerido)", XS.textoTot), C("", XS.textoTot), C("", XS.textoTot), C("", XS.textoTot), F(`$C$3-E${aFin+1}-${pagosD}`, ult.ingreso - sumSug - pagosD, XS.dineroTot), C("", XS.textoTot), C("", XS.textoTot)]);
   const hojaAj = { nombre:"Ajuste sugerido", filas: aj, anchos: [22, 26, 17, 19, 15, 14, 70], congelar: { col: 2, fila: 5 },
     colores: [{ rango:`F${aIni}:F${Math.max(aIni, aFin)}`, formula:`F${aIni}>0`, estilo:2 }, { rango:`F${aIni}:F${Math.max(aIni, aFin)}`, formula:`F${aIni}<0`, estilo:1 }] };
 
@@ -6862,7 +6931,7 @@ function ccHojasExcel(per){
   filasMetas.push([C("Fondo de emergencia", XS.subtitulo)]);
   filasMetas.push([C("Meses de cobertura", XS.texto), C(state.fondoEmergencia.meses||0, XS.numero)]);
   filasMetas.push([C("Ahorrado", XS.texto), C(Math.round(state.fondoEmergencia.ahorrado||0), XS.dinero)]);
-  filasMetas.push([C("Objetivo", XS.texto), C(Math.round(totalPresupuestado()*(state.fondoEmergencia.meses||0)), XS.dinero)]);
+  filasMetas.push([C("Objetivo", XS.texto), C(Math.round(totalPresupuestadoVigente()*(state.fondoEmergencia.meses||0)), XS.dinero)]);
 
   return [
     hojaRes, hojaRubro, hojaRec, hojaComp, hojaGraf, hojaAj,
@@ -8552,7 +8621,7 @@ function fechaEnMeses(meses){
   return `${MESES_LARGO[fin.getMonth()]} ${fin.getFullYear()}`;
 }
 function renderAhorrosLigero(){
-  const objetivo = totalPresupuestado() * (state.fondoEmergencia.meses||0);
+  const objetivo = totalPresupuestadoVigente() * (state.fondoEmergencia.meses||0);
   const falta = Math.max(0, objetivo - state.fondoEmergencia.ahorrado);
   const avance = objetivo>0 ? Math.min(100, state.fondoEmergencia.ahorrado/objetivo*100) : 0;
   document.getElementById("feObjetivoLabel").textContent = "Objetivo: " + money(objetivo);
@@ -8649,7 +8718,7 @@ function renderFeHistorial(){
 function ccAhorrosQuePidenElMes(){
   const items = [];
   const fe = state.fondoEmergencia || {};
-  const objFE = totalPresupuestado() * (fe.meses||0);
+  const objFE = totalPresupuestadoVigente() * (fe.meses||0);
   if((fe.aporteMensual||0) > 0 && !(objFE > 0 && (fe.ahorrado||0) >= objFE)) items.push({ nombre:"🛟 Fondo de emergencia", monto: fe.aporteMensual });
   (state.metas||[]).forEach(m=>{
     if(ccMetaCumplida(m)) return;
@@ -9033,7 +9102,7 @@ const CONFIG = {
   apiVersion: "https://api.github.com/repos/Yes0702/cuentasclaras/releases/latest",
   urlVersion: "https://github.com/Yes0702/cuentasclaras/releases/latest/download/version.json"
 };
-const APP_VERSION = "9.20";
+const APP_VERSION = "9.21";
 
 /* =====================================================================
    AVISO DE ACTUALIZACIÓN (revisa al abrir la app)
@@ -10230,8 +10299,11 @@ let ccNotifsConPermiso = null;   // null = aún no se sabe
 async function ccRevisarPermisoNotifs(){
   let ok = false;
   try{
+    // En la APK, con permiso, Android entrega el aviso aunque la app esté cerrada.
+    // En la web/PWA no es seguro (la página pudo estar cerrada): ahí el recuadro
+    // sigue saliendo hasta que la notificación de verdad se muestre (eso marca la alarma como avisada).
     if(ccNativo()) ok = await ccEstadoPermisoNativo();
-    else ok = ("Notification" in window) && Notification.permission === "granted";
+    else ok = false;
   }catch(e){ ok = false; }
   const cambio = ok !== ccNotifsConPermiso;
   ccNotifsConPermiso = ok;
@@ -10340,7 +10412,7 @@ function ccAportesPendientesMes(){
   const mes = fechaLocalHoy().slice(0,7);
   const out = [];
   const fe = state.fondoEmergencia || {};
-  const objFE = totalPresupuestado() * (fe.meses||0);
+  const objFE = totalPresupuestadoVigente() * (fe.meses||0);
   if((fe.aporteMensual||0) > 0 && objFE > 0 && (fe.ahorrado||0) < objFE){
     const aporto = (fe.historial||[]).some(h=> !h.retiro && (h.monto||0) > 0 && String(h.fecha||"").slice(0,7) === mes);
     if(!aporto) out.push({ tipo:"fondo", id:"fondo", nombre:"Fondo de emergencia", icono:"🛟", aporte: fe.aporteMensual, ahorrado: fe.ahorrado||0, objetivo: objFE });
@@ -11232,12 +11304,21 @@ if(typeof supabase !== "undefined"){
   }
 
   /* ---- Lo que es de cada celular (no se toma de la nube) ---- */
-  function ccConCamposDelCelular(datos, desde){
+  function ccConCamposDelCelular(datos, desde, comoBase){
     const d = JSON.parse(JSON.stringify(datos));
     d.mesActivo = desde.mesActivo;
     d.anioActivo = desde.anioActivo;
     d.alarmas = JSON.parse(JSON.stringify(desde.alarmas || []));
     d.usoRubros = JSON.parse(JSON.stringify(desde.usoRubros || {}));
+    // Si lo que llega no trae el presupuesto de los meses pasados (por ejemplo de una
+    // versión vieja o una copia), se conserva el de este celular en vez de borrarlo.
+    // La "base" (cómo estaba la nube la última vez) se congela con SU propio presupuesto,
+    // igual que lo hizo este celular, para poder ver qué cambió cada lado.
+    const pmVacio = x=> !x || typeof x !== "object" || !Object.keys(x).length;
+    if(pmVacio(d.presupuestoMeses)){
+      if(comoBase) ccCongelarPresupuestosPasados(d);
+      else if(!pmVacio(desde.presupuestoMeses)) d.presupuestoMeses = JSON.parse(JSON.stringify(desde.presupuestoMeses));
+    }
     return d;
   }
 
@@ -11253,6 +11334,13 @@ if(typeof supabase !== "undefined"){
     (ccSaveStateOriginal || window.saveState)();
     ccMarcarSincronizado(nube.actualizado_en, JSON.stringify(nube.datos));
     renderAll();
+    // Si la nube llegó sin el presupuesto de los meses pasados y este celular sí lo tiene, se vuelve a subir.
+    const nubeSinPM = !nube.datos || !nube.datos.presupuestoMeses || !Object.keys(nube.datos.presupuestoMeses).length;
+    if(nubeSinPM && Object.keys(state.presupuestoMeses||{}).length && ccSaveStateOriginal){
+      ccGuardarMarca(null, nube.actualizado_en, JSON.stringify(nube.datos));
+      ccMarcarPendiente();
+      setTimeout(()=>{ ccSubirANube(); }, 300);
+    }
   }
 
   /* ---- ¿Este dispositivo ya tiene algo real guardado (no solo lo vacío
@@ -11434,7 +11522,7 @@ if(typeof supabase !== "undefined"){
         localAntesDeVentana = { json, estado: JSON.parse(json) };
       };
       if(baseJSON){
-        const baseEstado = hidratar(ccConCamposDelCelular(JSON.parse(baseJSON), state), defaultState());
+        const baseEstado = hidratar(ccConCamposDelCelular(JSON.parse(baseJSON), state, true), defaultState());
         const u = ccUnir3(baseEstado, state, nubeEstado);
         if(u.conflictos.length){
           ccGuardarCopiaAntesDeSincronizar();
@@ -11462,7 +11550,9 @@ if(typeof supabase !== "undefined"){
       (ccSaveStateOriginal || window.saveState)();
       ccBaseNube = nube.actualizado_en;
       ccRegistrarActualizacionConocida(nube.actualizado_en);
-      const igualANube = ccCompararEstados(state, nubeEstado).total === 0;
+      const nubeSinPM = !nube.datos || !nube.datos.presupuestoMeses || !Object.keys(nube.datos.presupuestoMeses).length;
+      const igualANube = ccCompararEstados(state, nubeEstado).total === 0 && ccHuellaSync(state) === ccHuellaSync(nubeEstado)
+        && !(nubeSinPM && Object.keys(state.presupuestoMeses||{}).length);
       if(igualANube){
         ccUltimoEstadoSubidoJSON = JSON.stringify(nube.datos);
         ccMarcarSincronizado(nube.actualizado_en, JSON.stringify(nube.datos));
@@ -11568,7 +11658,7 @@ if(typeof supabase !== "undefined"){
       if(!ccCacheHuellaBase || ccCacheHuellaBase.hogar !== ccHogarId){
         const baseJSON = ccLeerBase();
         if(!baseJSON) return true;
-        const baseEstado = hidratar(ccConCamposDelCelular(JSON.parse(baseJSON), state), defaultState());
+        const baseEstado = hidratar(ccConCamposDelCelular(JSON.parse(baseJSON), state, true), defaultState());
         ccCacheHuellaBase = { hogar: ccHogarId, huella: ccHuellaSync(baseEstado) };
       }
       return ccHuellaSync(state) !== ccCacheHuellaBase.huella;
